@@ -1,0 +1,1623 @@
+import JSZip from 'jszip';
+import {
+  AUDIT_CATEGORIES,
+  type AuditCategory,
+  type AuditFootnote,
+  type AuditSubItem,
+  type DraftAuditCase,
+  type ParsedHwpxResult,
+  type RichTableCell,
+  type RichTableData,
+} from '../types/audit';
+
+const CATEGORY_RULES: Array<{ category: AuditCategory; terms: string[] }> = [
+  {
+    category: '채용',
+    terms: ['채용', '임용', '공고', '서류전형', '면접', '응시자격', '블라인드', '기간제', '공무직', '인사위원회', '합격자', '결격사유'],
+  },
+  {
+    category: '복무',
+    terms: ['복무', '출장', '연가', '병가', '휴가', '초과근무', '시간외근무', '지각', '조퇴', '결근', '겸직', '영리업무', '근태', '유연근무'],
+  },
+  {
+    category: '계약',
+    terms: ['계약', '수의계약', '입찰', '낙찰', '분할발주', '조달', '지체상금', '설계변경', '선금', '준공', '검수', '과업지시서', '원가계산'],
+  },
+  {
+    category: '회계·지출',
+    terms: ['회계', '지출', '예산', '세출', '세입', '업무추진비', '여비', '증빙', '지출결의', '이월', '전용', '결산', '수당', '카드', '집행'],
+  },
+  {
+    category: '민간위탁',
+    terms: ['민간위탁', '수탁기관', '위탁사무', '위탁협약', '수탁자', '위탁금', '재위탁', '성과평가', '지도점검', '위탁운영'],
+  },
+  {
+    category: '주민등록',
+    terms: ['주민등록', '전입신고', '거주불명', '초본', '등본', '인감', '본인서명', '주민등록번호', '사실조사', '말소', '전출'],
+  },
+  {
+    category: '사회복지',
+    terms: ['사회복지', '기초생활', '수급자', '복지급여', '아동수당', '보육', '노인', '장애인', '요양', '자활', '긴급복지', '차상위', '사회보장'],
+  },
+];
+
+const DOMAIN_GLOSSARY = [
+  '채용공고', '서류전형', '면접심사', '결격사유', '응시자격', '구비서류',
+  '복무관리', '초과근무', '출장여비', '겸직허가', '연가보상',
+  '수의계약', '분할발주', '일반경쟁입찰', '설계변경', '준공검사', '지체상금',
+  '예산집행', '지출결의', '업무추진비', '증빙서류', '예산전용', '회계처리',
+  '민간위탁', '수탁기관', '위탁협약', '지도점검', '위탁정산',
+  '주민등록', '전입신고', '사실조사', '거주불명등록', '인감증명',
+  '사회복지', '복지급여', '기초생활수급', '부정수급', '환수조치', '자격확인',
+];
+
+const KOREAN_STOPWORDS = new Set([
+  '대한', '관한', '위한', '따른', '통한', '있는', '없는', '같은', '해당', '관련', '사항', '내용', '결과',
+  '감사', '기관', '부서', '경우', '필요', '확인', '검토', '조치', '요구', '기준', '규정', '처리', '업무',
+  '적정', '부적정', '미흡', '소홀', '시행', '추진', '운영', '관리', '계획', '현황', '문제점', '사례',
+  '연도', '대상', '실시', '이후', '이전', '현재', '전체', '일부', '기타', '등의', '및', '또는', '판단기준',
+  '관계법령', '확인된', '감사결과', '일련번호', '제목', '소제목', '업무개요', '개요', '그런데', '사실이', '있습니다',
+]);
+
+type TextAlign = 'l' | 'c' | 'r';
+
+type ContentBlock =
+  | { type: 'paragraph'; text: string; isBold?: boolean; align?: TextAlign }
+  | { type: 'table'; table: RichTableData };
+
+interface StoredFootnote {
+  uid: number;
+  marker: string;
+  text: string;
+}
+
+interface WalkContext {
+  footnotesByUid: Map<number, StoredFootnote>;
+  nextUid: number;
+  nextNoteNum: number;
+  boldCharPrIds: Set<string>;
+  boldStyleIds: Set<string>;
+  paraAlignById: Map<string, TextAlign>;
+  styleParaPrById: Map<string, string>;
+  shadedBorderFillIds: Set<string>;
+}
+
+const FN_TOKEN_REGEX = /⟪FN:(\d+):(\d+)⟫/g;
+const RICH_TABLE_PREFIX = '⟪TBL:';
+const RICH_TABLE_SUFFIX = '⟫';
+
+function resolveFootnoteTokens(text: string): string {
+  return text.replace(FN_TOKEN_REGEX, '[주$2]');
+}
+
+export function parseRichTableToken(line: string): RichTableData | null {
+  const trimmed = (line || '').trim();
+  if (!trimmed.startsWith(RICH_TABLE_PREFIX) || !trimmed.endsWith(RICH_TABLE_SUFFIX)) {
+    return null;
+  }
+  try {
+    const jsonStr = trimmed.slice(RICH_TABLE_PREFIX.length, -RICH_TABLE_SUFFIX.length);
+    const parsed = JSON.parse(jsonStr) as RichTableData;
+    if (parsed && Array.isArray(parsed.rows) && typeof parsed.cols === 'number') {
+      return parsed;
+    }
+  } catch {
+    // Ignore malformed table token
+  }
+  return null;
+}
+
+export function richTableToPlainText(table: RichTableData): string {
+  return (table.rows || [])
+    .map((row) =>
+      row
+        .map((cell) => (cell.t || '').replace(/\s+/g, ' ').trim())
+        .filter(Boolean)
+        .join(' ')
+    )
+    .filter(Boolean)
+    .join(' ');
+}
+
+export function richTableToReadableText(table: RichTableData): string {
+  return (table.rows || [])
+    .map((row) => {
+      const cells = row.map((c) => (c.t || '').replace(/\r?\n+/g, ' / ').trim());
+      return `| ${cells.join(' | ')} |`;
+    })
+    .join('\n');
+}
+
+export function stripRichTableTokensForSearch(text: string): string {
+  if (!text || !text.includes(RICH_TABLE_PREFIX)) return text || '';
+  return text
+    .split('\n')
+    .map((line) => {
+      const parsed = parseRichTableToken(line);
+      return parsed ? richTableToPlainText(parsed) : line;
+    })
+    .join(' ');
+}
+
+export function convertRichTableTokensToReadableText(text: string): string {
+  if (!text || !text.includes(RICH_TABLE_PREFIX)) return text || '';
+  return text
+    .split('\n')
+    .map((line) => {
+      const parsed = parseRichTableToken(line);
+      return parsed ? richTableToReadableText(parsed) : line;
+    })
+    .join('\n');
+}
+
+export function clampString(value: string, maxLen: number): string {
+  const trimmed = value.trim();
+  if (trimmed.length <= maxLen) return trimmed;
+  return trimmed.slice(0, maxLen);
+}
+
+export function serializeTableToMarkdown(rows: string[][]): string {
+  if (rows.length === 0) return '';
+  const colCount = Math.max(...rows.map((r) => r.length));
+  if (colCount === 0) return '';
+
+  const normalizeCell = (val: string) =>
+    (val || '')
+      .replace(/\|/g, '｜')
+      .replace(/\r?\n+/g, ' / ')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+  const paddedRows = rows.map((r) => {
+    const cells = Array.from({ length: colCount }, (_, idx) => normalizeCell(r[idx] || ''));
+    return `| ${cells.join(' | ')} |`;
+  });
+
+  if (paddedRows.length === 1) {
+    const sep = `| ${Array.from({ length: colCount }, () => '---').join(' | ')} |`;
+    return [paddedRows[0], sep].join('\n');
+  }
+
+  const header = paddedRows[0];
+  const sep = `| ${Array.from({ length: colCount }, () => '---').join(' | ')} |`;
+  const body = paddedRows.slice(1);
+  return [header, sep, ...body].join('\n');
+}
+
+export function blocksToText(blocks: ContentBlock[]): string {
+  const parts: string[] = [];
+  for (const b of blocks) {
+    if (b.type === 'paragraph') {
+      if (b.text.trim()) parts.push(b.text.trim());
+    } else if (b.type === 'table') {
+      if (b.table.rows.length > 0) {
+        parts.push(`${RICH_TABLE_PREFIX}${JSON.stringify(b.table)}${RICH_TABLE_SUFFIX}`);
+      }
+    }
+  }
+  return parts.join('\n\n').trim();
+}
+
+export function buildSearchText(parts: {
+  caseNumber?: string;
+  title: string;
+  auditYear: number;
+  category: string;
+  legalBasis: string;
+  findingDetails: string;
+  subItems: AuditSubItem[];
+  footnotes: AuditFootnote[];
+  keywords: string[];
+  fileName: string;
+}): string {
+  const subText = (parts.subItems || [])
+    .map(
+      (s) =>
+        `${s.subtitle} ${stripRichTableTokensForSearch(s.legalBasis)} ${stripRichTableTokensForSearch(
+          s.findingDetails
+        )}`
+    )
+    .join(' ');
+  const noteText = (parts.footnotes || [])
+    .map((n) => `${n.marker} ${stripRichTableTokensForSearch(n.text)}`)
+    .join(' ');
+
+  const combined = [
+    parts.caseNumber || '',
+    parts.title,
+    String(parts.auditYear),
+    parts.category,
+    stripRichTableTokensForSearch(parts.legalBasis),
+    stripRichTableTokensForSearch(parts.findingDetails),
+    subText,
+    noteText,
+    parts.keywords.join(' '),
+    parts.fileName,
+  ]
+    .join(' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+
+  return clampString(combined, 50000);
+}
+
+export function inferCategory(text: string): AuditCategory {
+  let bestCategory: AuditCategory = '기타';
+  let bestScore = 0;
+  const lower = text.toLowerCase();
+
+  for (const rule of CATEGORY_RULES) {
+    let score = 0;
+    for (const term of rule.terms) {
+      if (lower.includes(term.toLowerCase())) {
+        score += 1;
+      }
+    }
+    if (score > bestScore) {
+      bestScore = score;
+      bestCategory = rule.category;
+    }
+  }
+  return AUDIT_CATEGORIES.includes(bestCategory) ? bestCategory : '기타';
+}
+
+export function extractKeywords(text: string, title = '', maxKeywords = 10): string[] {
+  const found: string[] = [];
+  const seen = new Set<string>();
+
+  const addKw = (kw: string) => {
+    const clean = kw.trim();
+    if (!clean || clean.length < 2 || clean.length > 30) return;
+    if (KOREAN_STOPWORDS.has(clean)) return;
+    if (!seen.has(clean)) {
+      seen.add(clean);
+      found.push(clean);
+    }
+  };
+
+  const combined = `${title} ${text}`;
+  for (const term of DOMAIN_GLOSSARY) {
+    if (combined.includes(term)) {
+      addKw(term);
+      if (found.length >= maxKeywords) return found;
+    }
+  }
+
+  const tokenFreq = new Map<string, number>();
+  const rawTokens = combined.match(/[가-힣]{2,10}/g) || [];
+  for (const token of rawTokens) {
+    const stripped = token.replace(/(은|는|이|가|을|를|의|에|에서|으로|로|와|과|도|만|부터|까지)$/, '');
+    if (stripped.length >= 2 && stripped.length <= 10 && !KOREAN_STOPWORDS.has(stripped)) {
+      const weight = title.includes(stripped) ? 3 : 1;
+      tokenFreq.set(stripped, (tokenFreq.get(stripped) || 0) + weight);
+    }
+  }
+
+  const sortedTokens = Array.from(tokenFreq.entries())
+    .sort((a, b) => b[1] - a[1])
+    .map(([word]) => word);
+
+  for (const word of sortedTokens) {
+    addKw(word);
+    if (found.length >= maxKeywords) break;
+  }
+
+  return found;
+}
+
+function parseHeaderStyles(headerXml: string): {
+  boldCharPrIds: Set<string>;
+  boldStyleIds: Set<string>;
+  paraAlignById: Map<string, TextAlign>;
+  styleParaPrById: Map<string, string>;
+  shadedBorderFillIds: Set<string>;
+} {
+  const boldCharPrIds = new Set<string>();
+  const boldStyleIds = new Set<string>();
+  const paraAlignById = new Map<string, TextAlign>();
+  const styleParaPrById = new Map<string, string>();
+  const shadedBorderFillIds = new Set<string>();
+
+  try {
+    const doc = new DOMParser().parseFromString(headerXml, 'application/xml');
+    const allEls = Array.from(doc.getElementsByTagName('*'));
+    for (const el of allEls) {
+      if (el.localName === 'charPr') {
+        const id = el.getAttribute('id');
+        if (!id) continue;
+        const boldAttr = el.getAttribute('bold');
+        if (boldAttr === '1' || boldAttr === 'true') {
+          boldCharPrIds.add(id);
+          continue;
+        }
+        const boldChild = Array.from(el.childNodes).find(
+          (c) => c.nodeType === Node.ELEMENT_NODE && (c as Element).localName === 'bold'
+        ) as Element | undefined;
+        if (boldChild) {
+          const val = boldChild.getAttribute('val');
+          if (val !== '0' && val !== 'false') {
+            boldCharPrIds.add(id);
+          }
+        }
+      } else if (el.localName === 'paraPr') {
+        const id = el.getAttribute('id');
+        if (!id) continue;
+        const alignEl = Array.from(el.childNodes).find(
+          (c) => c.nodeType === Node.ELEMENT_NODE && (c as Element).localName === 'align'
+        ) as Element | undefined;
+        const horz = (alignEl?.getAttribute('horizontal') || '').toUpperCase();
+        if (horz === 'CENTER') {
+          paraAlignById.set(id, 'c');
+        } else if (horz === 'RIGHT') {
+          paraAlignById.set(id, 'r');
+        } else if (horz) {
+          paraAlignById.set(id, 'l');
+        }
+      } else if (el.localName === 'borderFill') {
+        const id = el.getAttribute('id');
+        if (!id) continue;
+        const winBrushes = Array.from(el.getElementsByTagName('*')).filter(
+          (sub) => sub.localName === 'winBrush'
+        );
+        for (const wb of winBrushes) {
+          const fc = (wb.getAttribute('faceColor') || '').trim();
+          const lowerFc = fc.toLowerCase();
+          if (
+            fc &&
+            lowerFc !== 'none' &&
+            lowerFc !== '#ffffff' &&
+            lowerFc !== 'ffffff' &&
+            lowerFc !== '4294967295'
+          ) {
+            shadedBorderFillIds.add(id);
+            break;
+          }
+        }
+      }
+    }
+
+    for (const el of allEls) {
+      if (el.localName === 'style') {
+        const id = el.getAttribute('id');
+        if (!id) continue;
+        const charPrIdRef = el.getAttribute('charPrIDRef');
+        if (charPrIdRef && boldCharPrIds.has(charPrIdRef)) {
+          boldStyleIds.add(id);
+        }
+        const paraPrIdRef = el.getAttribute('paraPrIDRef');
+        if (paraPrIdRef) {
+          styleParaPrById.set(id, paraPrIdRef);
+        }
+      }
+    }
+  } catch {
+    // Ignore optional style parsing issues
+  }
+  return {
+    boldCharPrIds,
+    boldStyleIds,
+    paraAlignById,
+    styleParaPrById,
+    shadedBorderFillIds,
+  };
+}
+
+function extractTextFromTNode(tNode: Element): string {
+  let out = '';
+  for (const child of Array.from(tNode.childNodes)) {
+    if (child.nodeType === Node.TEXT_NODE || child.nodeType === Node.CDATA_SECTION_NODE) {
+      out += child.nodeValue || '';
+    } else if (child.nodeType === Node.ELEMENT_NODE) {
+      const el = child as Element;
+      const name = el.localName;
+      if (name === 'lineBreak') {
+        out += '\n';
+      } else if (name === 'tab' || name === 'nbSpace' || name === 'fwSpace') {
+        out += ' ';
+      } else {
+        out += extractTextFromTNode(el);
+      }
+    }
+  }
+  return out;
+}
+
+function extractNoteElement(noteNode: Element, ctx: WalkContext): string {
+  const numAttr = noteNode.getAttribute('number');
+  let numStr = numAttr && /^[1-9]\d*$/.test(numAttr) ? numAttr : '';
+  if (!numStr) {
+    const autoNum = Array.from(noteNode.getElementsByTagName('*')).find(
+      (el) => el.localName === 'autoNum'
+    );
+    const autoAttr = autoNum?.getAttribute('num');
+    if (autoAttr && /^[1-9]\d*$/.test(autoAttr)) {
+      numStr = autoAttr;
+    }
+  }
+  const resolvedNum = numStr ? Number(numStr) : ctx.nextNoteNum++;
+  if (numStr && Number(numStr) >= ctx.nextNoteNum) {
+    ctx.nextNoteNum = Number(numStr) + 1;
+  }
+  const marker = `${resolvedNum})`;
+
+  const subList = Array.from(noteNode.childNodes).find(
+    (c) => c.nodeType === Node.ELEMENT_NODE && (c as Element).localName === 'subList'
+  ) as Element | undefined;
+
+  const noteBlocks: ContentBlock[] = [];
+  if (subList) {
+    walkContainer(subList, noteBlocks, ctx);
+  } else {
+    walkContainer(noteNode, noteBlocks, ctx);
+  }
+
+  const noteText = resolveFootnoteTokens(blocksToText(noteBlocks))
+    .replace(new RegExp(`^${resolvedNum}\\)\\s*`), '')
+    .trim();
+
+  const uid = ctx.nextUid++;
+  if (noteText) {
+    ctx.footnotesByUid.set(uid, {
+      uid,
+      marker,
+      text: clampString(noteText, 5000),
+    });
+  }
+
+  return `⟪FN:${uid}:${resolvedNum}⟫`;
+}
+
+function extractTextFromRun(runNode: Element, ctx: WalkContext): string {
+  let buf = '';
+  for (const child of Array.from(runNode.childNodes)) {
+    if (child.nodeType !== Node.ELEMENT_NODE) continue;
+    const el = child as Element;
+    const name = el.localName;
+    if (name === 't') {
+      buf += extractTextFromTNode(el);
+    } else if (name === 'lineBreak') {
+      buf += '\n';
+    } else if (name === 'tab' || name === 'nbSpace' || name === 'fwSpace') {
+      buf += ' ';
+    } else if (name === 'footNote' || name === 'endNote') {
+      buf += extractNoteElement(el, ctx);
+    } else if (name === 'ctrl') {
+      for (const ctrlChild of Array.from(el.childNodes)) {
+        if (ctrlChild.nodeType !== Node.ELEMENT_NODE) continue;
+        const cEl = ctrlChild as Element;
+        if (cEl.localName === 'footNote' || cEl.localName === 'endNote') {
+          buf += extractNoteElement(cEl, ctx);
+        }
+      }
+    } else if (name !== 'tbl' && name !== 'secPr') {
+      const hasComplexSub = Array.from(el.getElementsByTagName('*')).some(
+        (sub) =>
+          sub.localName === 'tbl' ||
+          sub.localName === 'subList' ||
+          sub.localName === 'footNote' ||
+          sub.localName === 'endNote'
+      );
+      if (!hasComplexSub && el.textContent) {
+        buf += el.textContent;
+      }
+    }
+  }
+  return buf;
+}
+
+function extractParagraphDirectInfo(
+  pNode: Element,
+  ctx: WalkContext
+): { text: string; isBold: boolean; align: TextAlign } {
+  let line = '';
+  let boldChars = 0;
+  let totalVisibleChars = 0;
+  const pStyleId = pNode.getAttribute('styleIDRef') || '';
+  const pStyleIsBold = Boolean(pStyleId && ctx.boldStyleIds.has(pStyleId));
+
+  const directParaPrId = pNode.getAttribute('paraPrIDRef') || '';
+  const styleParaPrId = pStyleId ? ctx.styleParaPrById.get(pStyleId) || '' : '';
+  const align: TextAlign =
+    ctx.paraAlignById.get(directParaPrId) ||
+    ctx.paraAlignById.get(styleParaPrId) ||
+    'l';
+
+  for (const child of Array.from(pNode.childNodes)) {
+    if (child.nodeType !== Node.ELEMENT_NODE) continue;
+    const el = child as Element;
+    if (el.localName === 'run') {
+      const runText = extractTextFromRun(el, ctx);
+      line += runText;
+      const visibleLen = runText
+        .replace(/⟪FN:\d+:\d+⟫|\[주\d+\]/g, '')
+        .replace(/\s+/g, '').length;
+      if (visibleLen > 0) {
+        totalVisibleChars += visibleLen;
+        const charPrId = el.getAttribute('charPrIDRef') || '';
+        if (ctx.boldCharPrIds.has(charPrId) || (!charPrId && pStyleIsBold)) {
+          boldChars += visibleLen;
+        }
+      }
+    } else if (el.localName === 't') {
+      const tText = extractTextFromTNode(el);
+      line += tText;
+      const visibleLen = tText.replace(/\s+/g, '').length;
+      totalVisibleChars += visibleLen;
+      if (pStyleIsBold) {
+        boldChars += visibleLen;
+      }
+    }
+  }
+
+  const normalized = line
+    .split('\n')
+    .map((l) => l.replace(/[ \t]+/g, ' ').trim())
+    .join('\n')
+    .trim();
+
+  const isBold = totalVisibleChars > 0 && boldChars >= totalVisibleChars * 0.75;
+  return { text: normalized, isBold, align };
+}
+
+function cellBlocksToCellString(blocks: ContentBlock[]): { text: string; align: TextAlign } {
+  const parts: string[] = [];
+  const alignCounts: Record<TextAlign, number> = { l: 0, c: 0, r: 0 };
+
+  for (const b of blocks) {
+    if (b.type === 'paragraph') {
+      if (b.text.trim()) {
+        parts.push(b.text.trim());
+        alignCounts[b.align || 'l'] += 1;
+      }
+    } else if (b.type === 'table') {
+      const readable = richTableToReadableText(b.table);
+      if (readable) parts.push(readable);
+    }
+  }
+
+  let dominantAlign: TextAlign = 'l';
+  if (alignCounts.c > alignCounts.l && alignCounts.c >= alignCounts.r) {
+    dominantAlign = 'c';
+  } else if (alignCounts.r > alignCounts.l && alignCounts.r > alignCounts.c) {
+    dominantAlign = 'r';
+  }
+
+  return {
+    text: parts.join('\n').trim(),
+    align: dominantAlign,
+  };
+}
+
+interface ParsedRawCell {
+  blocks: ContentBlock[];
+  text: string;
+  align: TextAlign;
+  colAddr: number;
+  colSpan: number;
+  rowSpan: number;
+  width: number;
+  isHeaderAttr: boolean;
+  isShaded: boolean;
+}
+
+function extractTableNode(tblNode: Element, ctx: WalkContext): ContentBlock[] {
+  const formFlattenedBlocks: ContentBlock[] = [];
+  const captionBlocks: ContentBlock[] = [];
+
+  const captionNode = Array.from(tblNode.childNodes).find(
+    (c) => c.nodeType === Node.ELEMENT_NODE && (c as Element).localName === 'caption'
+  ) as Element | undefined;
+  if (captionNode) {
+    const capSubList = Array.from(captionNode.childNodes).find(
+      (c) => c.nodeType === Node.ELEMENT_NODE && (c as Element).localName === 'subList'
+    ) as Element | undefined;
+    walkContainer(capSubList || captionNode, captionBlocks, ctx);
+  }
+
+  const tblColCntAttr = Number(tblNode.getAttribute('colCnt') || 0);
+  const trNodes = Array.from(tblNode.childNodes).filter(
+    (c) => c.nodeType === Node.ELEMENT_NODE && (c as Element).localName === 'tr'
+  ) as Element[];
+
+  const rawRows: ParsedRawCell[][] = [];
+
+  for (const tr of trNodes) {
+    const tcNodes = Array.from(tr.childNodes).filter(
+      (c) => c.nodeType === Node.ELEMENT_NODE && (c as Element).localName === 'tc'
+    ) as Element[];
+
+    const rowCells: ParsedRawCell[] = [];
+    for (const tc of tcNodes) {
+      const children = Array.from(tc.childNodes).filter(
+        (c) => c.nodeType === Node.ELEMENT_NODE
+      ) as Element[];
+
+      const subList = children.find((el) => el.localName === 'subList');
+      const cellAddrEl = children.find((el) => el.localName === 'cellAddr');
+      const cellSpanEl = children.find((el) => el.localName === 'cellSpan');
+      const cellSzEl = children.find((el) => el.localName === 'cellSz');
+
+      const colAddrRaw = cellAddrEl?.getAttribute('colAddr');
+      const colAddr =
+        colAddrRaw !== null && colAddrRaw !== undefined && /^\d+$/.test(colAddrRaw)
+          ? Number(colAddrRaw)
+          : -1;
+      const colSpan = Math.max(1, Number(cellSpanEl?.getAttribute('colSpan')) || 1);
+      const rowSpan = Math.max(1, Number(cellSpanEl?.getAttribute('rowSpan')) || 1);
+      const width = Math.max(0, Number(cellSzEl?.getAttribute('width')) || 0);
+      const isHeaderAttr = tc.getAttribute('header') === '1';
+      const borderFillId = tc.getAttribute('borderFillIDRef') || '';
+      const isShaded = Boolean(borderFillId && ctx.shadedBorderFillIds.has(borderFillId));
+
+      const cellBlocks: ContentBlock[] = [];
+      walkContainer(subList || tc, cellBlocks, ctx);
+      const { text, align } = cellBlocksToCellString(cellBlocks);
+
+      rowCells.push({
+        blocks: cellBlocks,
+        text,
+        align,
+        colAddr,
+        colSpan,
+        rowSpan,
+        width,
+        isHeaderAttr,
+        isShaded,
+      });
+    }
+
+    if (rowCells.length > 0) {
+      if (rowCells.every((c) => c.colAddr >= 0)) {
+        rowCells.sort((a, b) => a.colAddr - b.colAddr);
+      }
+      rawRows.push(rowCells);
+    }
+  }
+
+  // Filter trailing completely empty rows if table has other content
+  while (rawRows.length > 1 && rawRows[rawRows.length - 1].every((c) => !c.text)) {
+    rawRows.pop();
+  }
+
+  if (rawRows.length === 0) {
+    return captionBlocks;
+  }
+
+  // Handle 1x1 single-cell box (often used for boxed/shaded bold sub-titles or titles in Hangul)
+  if (
+    rawRows.length === 1 &&
+    rawRows[0].length === 1 &&
+    rawRows[0][0].blocks.length === 1 &&
+    rawRows[0][0].blocks[0].type === 'paragraph' &&
+    rawRows[0][0].blocks[0].text.length <= 200
+  ) {
+    return [...captionBlocks, rawRows[0][0].blocks[0]];
+  }
+
+  // Handle 1-row '조치할 사항' box
+  if (rawRows.length === 1 && rawRows[0].length <= 2) {
+    const col0Text = rawRows[0][0].text.replace(/\s+/g, ' ').trim();
+    if (/^(?:(?:[□■○●◎◇◈▪▫▶▷◆‣⁃☞※\-*①-⑩]|[ⅠⅡⅢⅣⅤⅥⅦⅧⅨⅩ]+\.|\d+\.|\(\d+\)|\d+\)|[가-힣]\.|\([가-힣]\)|[가-힣]\))\s*)?(?:\[|【|<)?\s*조\s*치\s*할\s*사\s*항\s*(?:\]|】|>)?(?:\s|$|[:：(\[\-·ㆍ])/.test(col0Text)) {
+      return [
+        ...captionBlocks,
+        { type: 'paragraph', text: col0Text, isBold: true },
+        ...(rawRows[0][1]?.blocks || []),
+      ];
+    }
+  }
+
+  // Detect if this outer table is an Audit Case Form Template (requires strong form signals)
+  let hasSerialSignal = false;
+  let formSignalCount = 0;
+  for (const rowCells of rawRows) {
+    const firstCellText = (rowCells[0]?.text || '').replace(/\s+/g, ' ').trim();
+    if (/\[\s*일련번호\s*[:：]\s*\d+/.test(firstCellText)) {
+      hasSerialSignal = true;
+      formSignalCount += 1;
+    } else if (
+      /^제\s+목(?:\s|$)/.test(firstCellText) ||
+      /^(?:\d+\.|[가-힣]\.)?\s*업\s*무\s*개\s*요(?:\s|$)/.test(firstCellText) ||
+      /^(?:\d+\.|[가-힣]\.)?\s*관\s*계\s*법\s*령\s*및\s*판\s*단\s*기\s*준/.test(firstCellText) ||
+      /^(?:\d+\.|[가-힣]\.)?\s*감\s*사\s*결\s*과\s*확\s*인\s*된\s*문\s*제\s*점/.test(firstCellText) ||
+      /^(?:\d+\.|[가-힣]\.)?\s*조\s*치\s*할\s*사\s*항(?:\s|$)/.test(firstCellText)
+    ) {
+      formSignalCount += 1;
+    }
+  }
+  const isFormLayoutTable =
+    rawRows.length >= 2 && (hasSerialSignal || formSignalCount >= 2);
+
+  if (isFormLayoutTable) {
+    for (const rowCells of rawRows) {
+      const col0Text = (rowCells[0]?.text || '').trim();
+      const col1Blocks = rowCells[1]?.blocks || [];
+      const col1Text = (rowCells[1]?.text || '').trim();
+
+      if (/\[\s*일련번호\s*[:：]\s*\d+/.test(col0Text)) {
+        formFlattenedBlocks.push({ type: 'paragraph', text: col0Text, isBold: true });
+        if (col1Text) {
+          formFlattenedBlocks.push(...col1Blocks);
+        }
+      } else if (/^제\s+목(?:\s*[:：]?\s*(.*))?$/.test(col0Text)) {
+        const inlineVal = col0Text.replace(/^제\s+목\s*[:：]?\s*/, '').trim();
+        const titleVal = inlineVal || col1Text;
+        if (titleVal) {
+          formFlattenedBlocks.push({ type: 'paragraph', text: `제 목 ${titleVal}`, isBold: true });
+        }
+      } else if (/^(?:\d+\.|[가-힣]\.)?\s*업\s*무\s*개\s*요/.test(col0Text)) {
+        formFlattenedBlocks.push({ type: 'paragraph', text: col0Text, isBold: true });
+        formFlattenedBlocks.push(...col1Blocks);
+      } else if (/^(?:\d+\.|[가-힣]\.)?\s*관\s*계\s*법\s*령\s*및\s*판\s*단\s*기\s*준/.test(col0Text)) {
+        formFlattenedBlocks.push({ type: 'paragraph', text: col0Text, isBold: true });
+        formFlattenedBlocks.push(...col1Blocks);
+      } else if (/^(?:\d+\.|[가-힣]\.)?\s*감\s*사\s*결\s*과\s*확\s*인\s*된\s*문\s*제\s*점/.test(col0Text)) {
+        formFlattenedBlocks.push({ type: 'paragraph', text: col0Text, isBold: true });
+        formFlattenedBlocks.push(...col1Blocks);
+      } else if (/^(?:\d+\.|[가-힣]\.)?\s*조\s*치\s*할\s*사\s*항/.test(col0Text)) {
+        formFlattenedBlocks.push({ type: 'paragraph', text: col0Text, isBold: true });
+        formFlattenedBlocks.push(...col1Blocks);
+      } else {
+        for (const c of rowCells) {
+          formFlattenedBlocks.push(...c.blocks);
+        }
+      }
+    }
+    return [...captionBlocks, ...formFlattenedBlocks];
+  }
+
+  // Otherwise, preserve full grid structure (colSpan, rowSpan, widths, header, shading, alignment)!
+  let maxCols = tblColCntAttr > 0 ? tblColCntAttr : 0;
+  for (const rowCells of rawRows) {
+    let cursor = 0;
+    for (const c of rowCells) {
+      const start = c.colAddr >= 0 ? c.colAddr : cursor;
+      const end = start + c.colSpan;
+      if (end > maxCols) maxCols = end;
+      cursor = end;
+    }
+  }
+  maxCols = Math.max(1, maxCols);
+
+  // Derive proportional column widths from <hp:cellSz>
+  const rawColWidths = new Array<number>(maxCols).fill(0);
+  for (const rowCells of rawRows) {
+    let cursor = 0;
+    for (const c of rowCells) {
+      const start = c.colAddr >= 0 ? c.colAddr : cursor;
+      if (c.width > 0 && c.colSpan === 1 && start < maxCols && rawColWidths[start] === 0) {
+        rawColWidths[start] = c.width;
+      }
+      cursor = start + c.colSpan;
+    }
+  }
+  // Fallback: split spanning cell widths evenly for any column still 0
+  if (rawColWidths.some((w) => w === 0)) {
+    for (const rowCells of rawRows) {
+      let cursor = 0;
+      for (const c of rowCells) {
+        const start = c.colAddr >= 0 ? c.colAddr : cursor;
+        if (c.width > 0 && c.colSpan > 1) {
+          const perCol = c.width / c.colSpan;
+          for (let k = 0; k < c.colSpan && start + k < maxCols; k++) {
+            if (rawColWidths[start + k] === 0) {
+              rawColWidths[start + k] = perCol;
+            }
+          }
+        }
+        cursor = start + c.colSpan;
+      }
+    }
+  }
+  const totalWidth = rawColWidths.reduce((acc, w) => acc + w, 0);
+  const wPct =
+    totalWidth > 0 && rawColWidths.every((w) => w > 0)
+      ? rawColWidths.map((w) => Math.round((w / totalWidth) * 1000) / 10)
+      : undefined;
+
+  // Determine header rows cleanly
+  let headerRowCount = 0;
+  const hasExplicitHeaderAttr = rawRows.some((r) => r.some((c) => c.isHeaderAttr));
+  if (hasExplicitHeaderAttr) {
+    for (let rIdx = 0; rIdx < rawRows.length; rIdx++) {
+      for (const c of rawRows[rIdx]) {
+        if (c.isHeaderAttr) {
+          headerRowCount = Math.max(headerRowCount, rIdx + c.rowSpan);
+        }
+      }
+    }
+    if (headerRowCount >= rawRows.length) {
+      headerRowCount = 0;
+    }
+  } else if (rawRows.length >= 2) {
+    const row0MaxSpan = Math.max(1, ...rawRows[0].map((c) => c.rowSpan));
+    let shadedTopRows = 0;
+    for (let rIdx = 0; rIdx < rawRows.length - 1; rIdx++) {
+      if (rawRows[rIdx].some((c) => c.isShaded)) {
+        shadedTopRows = rIdx + 1;
+      } else {
+        break;
+      }
+    }
+    headerRowCount = Math.min(rawRows.length - 1, Math.max(row0MaxSpan, shadedTopRows, 1));
+  }
+
+  const richRows: RichTableCell[][] = rawRows.map((rowCells, rIdx) =>
+    rowCells.map((c) => {
+      const isHeader = hasExplicitHeaderAttr
+        ? headerRowCount > 0
+          ? rIdx < headerRowCount
+          : c.isHeaderAttr
+        : rIdx < headerRowCount;
+
+      const cellObj: RichTableCell = { t: c.text };
+      if (c.colSpan > 1) cellObj.cs = c.colSpan;
+      if (c.rowSpan > 1) cellObj.rs = c.rowSpan;
+      if (isHeader) cellObj.h = true;
+      if (!isHeader && c.isShaded) cellObj.bg = true;
+      if (c.align !== 'l') cellObj.al = c.align;
+      return cellObj;
+    })
+  );
+
+  const tableData: RichTableData = {
+    cols: maxCols,
+    ...(wPct ? { w: wPct } : {}),
+    rows: richRows,
+  };
+
+  return [...captionBlocks, { type: 'table', table: tableData }];
+}
+
+function walkContainer(
+  node: Element,
+  blocks: ContentBlock[],
+  ctx: WalkContext
+): void {
+  for (const child of Array.from(node.childNodes)) {
+    if (child.nodeType !== Node.ELEMENT_NODE) continue;
+    const el = child as Element;
+    if (el.localName === 'p') {
+      const { text, isBold, align } = extractParagraphDirectInfo(el, ctx);
+      if (text) {
+        for (const subLine of text.split('\n')) {
+          if (subLine.trim()) {
+            blocks.push({ type: 'paragraph', text: subLine.trim(), isBold, align });
+          }
+        }
+      }
+
+      // Walk nested tables and drawing shape subLists in document order
+      const nestedContainers = Array.from(el.getElementsByTagName('*')).filter(
+        (sub) => sub.localName === 'tbl' || sub.localName === 'subList'
+      );
+      for (const sub of nestedContainers) {
+        let parent = sub.parentElement;
+        let insideHandledContainer = false;
+        while (parent && parent !== el) {
+          if (
+            parent.localName === 'tbl' ||
+            parent.localName === 'subList' ||
+            parent.localName === 'footNote' ||
+            parent.localName === 'endNote'
+          ) {
+            insideHandledContainer = true;
+            break;
+          }
+          parent = parent.parentElement;
+        }
+        if (!insideHandledContainer) {
+          if (sub.localName === 'tbl') {
+            blocks.push(...extractTableNode(sub, ctx));
+          } else if (sub.localName === 'subList') {
+            walkContainer(sub, blocks, ctx);
+          }
+        }
+      }
+    } else if (el.localName === 'tbl') {
+      blocks.push(...extractTableNode(el, ctx));
+    } else if (el.localName !== 'secPr' && el.localName !== 'ctrl') {
+      walkContainer(el, blocks, ctx);
+    }
+  }
+}
+
+const SERIAL_REGEX = /\[\s*일련번호\s*[:：]\s*(\d+(?:-\d+)?)\s*\]/;
+const TITLE_LINE_REGEX = /^제\s+목\s*[:：]?\s*(.+)$/;
+const OVERVIEW_HEADER_REGEX = /^(?:[□○◦•▪▶◆\-*]|\d+\.|\(\d+\)|[가-힣]\.)?\s*업\s*무\s*개\s*요(?:\s*[:：].*)?$/;
+const LEGAL_HEADER_REGEX = /^(?:([□○◦•▪▶◆\-*]|\d+\.|\(\d+\)|[가-힣]\.)\s*)?관\s*계\s*법\s*령\s*및\s*판\s*단\s*기\s*준\s*\d*\s*[:：]?\s*(.*)$/;
+const FINDING_HEADER_REGEX = /^(?:([□○◦•▪▶◆\-*]|\d+\.|\(\d+\)|[가-힣]\.)\s*)?감\s*사\s*결\s*과\s*확\s*인\s*된\s*문\s*제\s*점\s*\d*\s*[:：]?\s*(.*)$/;
+const ACTION_HEADER_REGEX =
+  /^(?:(?:[□■○●◎◇◈▪▫▶▷◆‣⁃☞※\-*①-⑩]|[ⅠⅡⅢⅣⅤⅥⅦⅧⅨⅩ]+\.|\d+\.|\(\d+\)|\d+\)|[가-힣]\.|\([가-힣]\)|[가-힣]\))\s*)?(?:\[|【|<)?\s*조\s*치\s*할\s*사\s*항\s*(?:\]|】|>)?(?:\s|$|[:：(\[\-·ㆍ])/;
+const EXPLICIT_SUBTITLE_REGEX = /^(?:소제목\s*\d*\s*[:：]\s*(.+)|【\s*소제목\s*\d*\s*】\s*(.+))$/;
+const NUMBERED_OR_BULLETED_HEADING_REGEX = /^(?:([1-9]\d?)\.\s+|([1-9]\d?)\)\s+|\(([1-9]\d?)\)\s+|([□■▶◆○◦•▪‣☞\-])\s+)(.+)$/;
+const TABLE_CAPTION_REGEX = /^(?:\[\s*표\s*\d+[^\]]*\]|<\s*표\s*\d+[^>]*>|\(\s*표\s*\d+[^)]*\)|표\s*\d+\s*[:：.>])/;
+const UNIT_OR_NOTE_LINE_REGEX = /^(?:[\(\[]\s*(?:단위\s*[:：]|(?:\d{4}\s*[.\-년]\s*\d{1,2}\s*[.\-월]\s*(?:\d{1,2}\s*[.\-일]?)?|기준일\s*[:：]).*(?:기준|현재))\s*.*[\)\]]|단위\s*[:：]\s*[^\n]{1,40}|※|주\s*\d*\s*[:：)])/;
+const SENTENCE_ENDING_REGEX = /(?:다|요|음|함|임|됨|니다)\.?(?:\s*(?:⟪FN:\d+:\d+⟫|\[주\d+\]))*$/;
+
+function stripHeadingPrefix(line: string): string {
+  const m = line.match(NUMBERED_OR_BULLETED_HEADING_REGEX);
+  if (m && m[5]) {
+    return m[5].trim();
+  }
+  return line.trim();
+}
+
+/**
+ * Lookahead helper: checks whether `blocks[idx]` is a sub-title heading.
+ * A paragraph is a sub-title if:
+ * 1) It is NOT a reserved header (제목, 업무 개요, 관계법령, 문제점, 조치할 사항, [표 N], 단위/기준/주석) and NOT a normal declarative sentence ending in 다./습니다.
+ * 2) Within the next 1-2 blocks (without hitting a table or another body sentence), the upcoming header is
+ *    "관계법령 및 판단기준" (specifically NOT "2. 관계법령 및 판단기준", which belongs to a normal non-subtitle case)
+ *    or "가. 감사결과 확인된 문제점".
+ * 3) AND either the line is bold / prefixed heading, OR it sits immediately before "가. 관계법령 및 판단기준" (handling bold font families without <hh:bold/>).
+ */
+function isSubtitleParagraph(
+  blocks: ContentBlock[],
+  idx: number
+): { isSub: boolean; cleanSubtitle: string } {
+  const block = blocks[idx];
+  if (block.type !== 'paragraph') return { isSub: false, cleanSubtitle: '' };
+  const line = block.text.trim();
+  if (!line || line.length > 160) return { isSub: false, cleanSubtitle: '' };
+
+  if (
+    TITLE_LINE_REGEX.test(line) ||
+    OVERVIEW_HEADER_REGEX.test(line) ||
+    LEGAL_HEADER_REGEX.test(line) ||
+    FINDING_HEADER_REGEX.test(line) ||
+    ACTION_HEADER_REGEX.test(line) ||
+    TABLE_CAPTION_REGEX.test(line) ||
+    UNIT_OR_NOTE_LINE_REGEX.test(line) ||
+    SERIAL_REGEX.test(line)
+  ) {
+    return { isSub: false, cleanSubtitle: '' };
+  }
+
+  // Explicit "소제목: ..." syntax
+  const explicitMatch = line.match(EXPLICIT_SUBTITLE_REGEX);
+  if (explicitMatch) {
+    return {
+      isSub: true,
+      cleanSubtitle: (explicitMatch[1] || explicitMatch[2] || '').trim(),
+    };
+  }
+
+  // Reject normal prose sentences (e.g. "...사실이 있습니다.", "...추진하였다.")
+  if (SENTENCE_ENDING_REGEX.test(line)) {
+    return { isSub: false, cleanSubtitle: '' };
+  }
+
+  const hasPrefix = NUMBERED_OR_BULLETED_HEADING_REGEX.test(line);
+  const isBold = Boolean(block.isBold);
+
+  // Look ahead up to 2 non-empty paragraphs for "관계법령 및 판단기준" (e.g. "가. 관계법령 및 판단기준")
+  let nonEmptyChecked = 0;
+  for (let j = idx + 1; j < blocks.length && nonEmptyChecked < 2; j++) {
+    const next = blocks[j];
+    if (next.type === 'table') {
+      return { isSub: false, cleanSubtitle: '' };
+    }
+    const nextLine = next.text.trim();
+    if (!nextLine) continue;
+    nonEmptyChecked += 1;
+
+    const legalMatch = nextLine.match(LEGAL_HEADER_REGEX);
+    if (legalMatch) {
+      const nextPrefix = (legalMatch[1] || '').trim();
+      // If the upcoming legal header is "2. 관계법령 및 판단기준", this is a normal non-subtitle case
+      if (nextPrefix === '2.') {
+        return { isSub: false, cleanSubtitle: '' };
+      }
+      const isImmediateAlphaLegal = nonEmptyChecked === 1 && /^[가-하]\.$/.test(nextPrefix);
+      if (isBold || hasPrefix || (isImmediateAlphaLegal && line.length <= 120 && !line.endsWith('.'))) {
+        return { isSub: true, cleanSubtitle: stripHeadingPrefix(line) };
+      }
+      return { isSub: false, cleanSubtitle: '' };
+    }
+
+    const findingMatch = nextLine.match(FINDING_HEADER_REGEX);
+    if (findingMatch) {
+      const nextPrefix = (findingMatch[1] || '').trim();
+      if (nextPrefix === '3.') {
+        return { isSub: false, cleanSubtitle: '' };
+      }
+      if (isBold || hasPrefix) {
+        return { isSub: true, cleanSubtitle: stripHeadingPrefix(line) };
+      }
+      return { isSub: false, cleanSubtitle: '' };
+    }
+
+    // If next line is a normal sentence, stop looking ahead
+    if (SENTENCE_ENDING_REGEX.test(nextLine)) {
+      return { isSub: false, cleanSubtitle: '' };
+    }
+  }
+
+  return { isSub: false, cleanSubtitle: '' };
+}
+
+function parseSingleCaseBlock(
+  caseNumber: string,
+  blocks: ContentBlock[],
+  footnotesByUid: Map<number, StoredFootnote>,
+  auditYear: number,
+  fallbackTitle: string
+): DraftAuditCase {
+  let extractedTitle = '';
+  let seenTitle = false;
+
+  interface TempSection {
+    subtitle: string;
+    legalBlocks: ContentBlock[];
+    findingBlocks: ContentBlock[];
+  }
+
+  const sections: TempSection[] = [];
+  let currentSection: TempSection = {
+    subtitle: '',
+    legalBlocks: [],
+    findingBlocks: [],
+  };
+  let mode: 'none' | 'overview' | 'legal' | 'finding' | 'ignored' = 'none';
+
+  const pushCurrentIfNotEmpty = () => {
+    if (
+      currentSection.subtitle ||
+      currentSection.legalBlocks.length > 0 ||
+      currentSection.findingBlocks.length > 0
+    ) {
+      sections.push(currentSection);
+    }
+  };
+
+  for (let i = 0; i < blocks.length; i++) {
+    const block = blocks[i];
+
+    if (block.type === 'table') {
+      if (mode === 'legal') {
+        currentSection.legalBlocks.push(block);
+      } else if (mode === 'finding') {
+        currentSection.findingBlocks.push(block);
+      }
+      continue;
+    }
+
+    const line = block.text.trim();
+    if (!line) continue;
+
+    // 1. Title: strictly text next to '제 (띄어쓰기) 목'
+    if (!seenTitle) {
+      const titleMatch = line.match(TITLE_LINE_REGEX);
+      if (titleMatch) {
+        extractedTitle = titleMatch[1].trim();
+        seenTitle = true;
+        continue;
+      }
+      const midMatch = line.match(/제\s+목\s*[:：]?\s*(.+)$/);
+      if (midMatch) {
+        extractedTitle = midMatch[1].trim();
+        seenTitle = true;
+        continue;
+      }
+    }
+
+    // 2. '1. 업무 개요' -> skip its body until '2. ...' or '가. ...' starts
+    if (OVERVIEW_HEADER_REGEX.test(line)) {
+      mode = 'overview';
+      continue;
+    }
+
+    // 3. Check for Sub-title BEFORE checking legal/finding/action
+    const subCheck = isSubtitleParagraph(blocks, i);
+    if (subCheck.isSub) {
+      if (
+        currentSection.subtitle ||
+        currentSection.legalBlocks.length > 0 ||
+        currentSection.findingBlocks.length > 0
+      ) {
+        pushCurrentIfNotEmpty();
+      }
+      currentSection = {
+        subtitle: subCheck.cleanSubtitle,
+        legalBlocks: [],
+        findingBlocks: [],
+      };
+      mode = 'none';
+      continue;
+    }
+
+    // 4. '조치할 사항' -> strip this header and everything below it (until next case or subtitle)
+    if (ACTION_HEADER_REGEX.test(line)) {
+      mode = 'ignored';
+      continue;
+    }
+
+    // 5. '관계법령 및 판단기준'
+    const legalMatch = line.match(LEGAL_HEADER_REGEX);
+    if (legalMatch) {
+      if (
+        currentSection.legalBlocks.length > 0 ||
+        currentSection.findingBlocks.length > 0
+      ) {
+        pushCurrentIfNotEmpty();
+        currentSection = {
+          subtitle: '',
+          legalBlocks: [],
+          findingBlocks: [],
+        };
+      }
+      mode = 'legal';
+      const remainder = (legalMatch[2] || '').trim();
+      if (remainder) {
+        currentSection.legalBlocks.push({ type: 'paragraph', text: remainder });
+      }
+      continue;
+    }
+
+    // 6. '감사결과 확인된 문제점'
+    const findingMatch = line.match(FINDING_HEADER_REGEX);
+    if (findingMatch) {
+      if (currentSection.findingBlocks.length > 0) {
+        pushCurrentIfNotEmpty();
+        currentSection = {
+          subtitle: '',
+          legalBlocks: [],
+          findingBlocks: [],
+        };
+      }
+      mode = 'finding';
+      const remainder = (findingMatch[2] || '').trim();
+      if (remainder) {
+        currentSection.findingBlocks.push({ type: 'paragraph', text: remainder });
+      }
+      continue;
+    }
+
+    // 7. Body content routing (blocks in 'none', 'overview', or 'ignored' are excluded)
+    if (mode === 'legal') {
+      currentSection.legalBlocks.push(block);
+    } else if (mode === 'finding') {
+      currentSection.findingBlocks.push(block);
+    }
+  }
+
+  pushCurrentIfNotEmpty();
+
+  // Distinguish Sub-title cases vs Standard cases
+  const isSubtitleCase =
+    sections.length > 1 || (sections.length === 1 && Boolean(sections[0].subtitle));
+
+  let rawTitle = extractedTitle || fallbackTitle;
+  let rawLegalBasis = '';
+  let rawFindingDetails = '';
+  let rawSubItems: AuditSubItem[] = [];
+
+  if (isSubtitleCase) {
+    rawSubItems = sections.slice(0, 20).map((sec, idx) => ({
+      subtitle: sec.subtitle || `소제목 ${idx + 1}`,
+      legalBasis: blocksToText(sec.legalBlocks),
+      findingDetails: blocksToText(sec.findingBlocks),
+    }));
+  } else if (sections.length === 1) {
+    rawLegalBasis = blocksToText(sections[0].legalBlocks);
+    rawFindingDetails = blocksToText(sections[0].findingBlocks);
+  }
+
+  if (!rawLegalBasis && !rawFindingDetails && rawSubItems.length === 0) {
+    rawFindingDetails = blocksToText(blocks);
+  }
+
+  // Collect ONLY the unique footnote UIDs actually referenced inside this case's kept content
+  const rawCombined = [
+    rawTitle,
+    rawLegalBasis,
+    rawFindingDetails,
+    ...rawSubItems.map((s) => `${s.subtitle} ${s.legalBasis} ${s.findingDetails}`),
+  ].join('\n');
+
+  const caseFootnotes: AuditFootnote[] = [];
+  const seenNoteUids = new Set<number>();
+  const tokenScanRegex = /⟪FN:(\d+):(\d+)⟫/g;
+  let m: RegExpExecArray | null;
+  while ((m = tokenScanRegex.exec(rawCombined)) !== null) {
+    const uid = Number(m[1]);
+    if (seenNoteUids.has(uid)) continue;
+    seenNoteUids.add(uid);
+    const stored = footnotesByUid.get(uid);
+    if (stored) {
+      caseFootnotes.push({
+        marker: stored.marker,
+        text: stored.text,
+      });
+      if (caseFootnotes.length >= 30) break;
+    }
+  }
+
+  // Resolve internal footnote tokens -> visible [주N] markers, then clamp to schema limits
+  const title = clampString(resolveFootnoteTokens(rawTitle), 300);
+  const legalBasis = clampString(resolveFootnoteTokens(rawLegalBasis), 15000);
+  const findingDetails = clampString(resolveFootnoteTokens(rawFindingDetails), 30000);
+  const subItems: AuditSubItem[] = rawSubItems.map((s) => ({
+    subtitle: clampString(resolveFootnoteTokens(s.subtitle), 300),
+    legalBasis: clampString(resolveFootnoteTokens(s.legalBasis), 15000),
+    findingDetails: clampString(resolveFootnoteTokens(s.findingDetails), 25000),
+  }));
+
+  const caseCombined = [
+    title,
+    legalBasis,
+    findingDetails,
+    ...subItems.map((s) => `${s.subtitle} ${s.legalBasis} ${s.findingDetails}`),
+  ].join('\n');
+
+  const category = inferCategory(caseCombined);
+  const keywords = extractKeywords(caseCombined, title);
+
+  return {
+    tempId: `draft_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+    caseNumber: clampString(caseNumber, 80),
+    title,
+    auditYear,
+    category,
+    legalBasis,
+    findingDetails,
+    subItems,
+    footnotes: caseFootnotes,
+    keywords,
+    status: 'published',
+    selected: true,
+  };
+}
+
+export async function parseHwpxFile(
+  file: File | Blob,
+  fileNameOverride?: string
+): Promise<ParsedHwpxResult> {
+  const fileName = fileNameOverride || (file instanceof File ? file.name : 'audit_result.hwpx');
+  const fileSize = file.size;
+
+  const buffer = await file.arrayBuffer();
+  const zip = await JSZip.loadAsync(buffer);
+
+  let hpfTitle = '';
+  const contentHpfEntry = zip.file('Contents/content.hpf') || zip.file('contents/content.hpf');
+  if (contentHpfEntry) {
+    try {
+      const hpfXml = await contentHpfEntry.async('text');
+      const hpfDoc = new DOMParser().parseFromString(hpfXml, 'application/xml');
+      const titleEls = Array.from(hpfDoc.getElementsByTagName('*')).filter(
+        (el) => el.localName === 'title'
+      );
+      if (titleEls[0]?.textContent?.trim()) {
+        hpfTitle = titleEls[0].textContent.trim();
+      }
+    } catch {
+      // Ignore optional metadata
+    }
+  }
+
+  let boldCharPrIds = new Set<string>();
+  let boldStyleIds = new Set<string>();
+  let paraAlignById = new Map<string, TextAlign>();
+  let styleParaPrById = new Map<string, string>();
+  let shadedBorderFillIds = new Set<string>();
+
+  const headerEntry = zip.file('Contents/header.xml') || zip.file('contents/header.xml');
+  if (headerEntry) {
+    try {
+      const headerXml = await headerEntry.async('text');
+      const parsedStyles = parseHeaderStyles(headerXml);
+      boldCharPrIds = parsedStyles.boldCharPrIds;
+      boldStyleIds = parsedStyles.boldStyleIds;
+      paraAlignById = parsedStyles.paraAlignById;
+      styleParaPrById = parsedStyles.styleParaPrById;
+      shadedBorderFillIds = parsedStyles.shadedBorderFillIds;
+    } catch {
+      // Ignore optional header parsing error
+    }
+  }
+
+  const sectionPaths = Object.keys(zip.files)
+    .filter((name) => /^contents\/section\d+\.xml$/i.test(name) && !zip.files[name].dir)
+    .sort((a, b) => {
+      const numA = Number(a.match(/section(\d+)\.xml/i)?.[1] || 0);
+      const numB = Number(b.match(/section(\d+)\.xml/i)?.[1] || 0);
+      return numA - numB;
+    });
+
+  const allBlocks: ContentBlock[] = [];
+  const walkCtx: WalkContext = {
+    footnotesByUid: new Map<number, StoredFootnote>(),
+    nextUid: 1,
+    nextNoteNum: 1,
+    boldCharPrIds,
+    boldStyleIds,
+    paraAlignById,
+    styleParaPrById,
+    shadedBorderFillIds,
+  };
+  const parser = new DOMParser();
+
+  for (const path of sectionPaths) {
+    const xmlStr = await zip.file(path)!.async('text');
+    const doc = parser.parseFromString(xmlStr, 'application/xml');
+    if (doc.documentElement) {
+      walkContainer(doc.documentElement, allBlocks, walkCtx);
+    }
+  }
+
+  if (allBlocks.length === 0) {
+    const prvEntry = zip.file('Preview/PrvText.txt') || zip.file('preview/prvtext.txt');
+    if (prvEntry) {
+      const rawPrv = await prvEntry.async('text');
+      for (const line of rawPrv.split(/\r?\n/)) {
+        if (line.trim()) {
+          allBlocks.push({ type: 'paragraph', text: line.trim() });
+        }
+      }
+    }
+  }
+
+  const rawText = convertRichTableTokensToReadableText(resolveFootnoteTokens(blocksToText(allBlocks)));
+  if (!rawText) {
+    throw new Error(
+      'HWPX 파일에서 추출 가능한 본문 텍스트를 찾지 못했습니다. 유효한 HWPX 문서인지 확인해 주세요.'
+    );
+  }
+
+  const baseName = fileName.replace(/\.hwpx$/i, '').trim();
+  const yearMatch =
+    `${baseName}\n${rawText.slice(0, 600)}`.match(/(20\d{2})\s*(?:년|년도|-)/) ||
+    baseName.match(/(20\d{2})/);
+  const auditYear = yearMatch
+    ? Math.min(2100, Math.max(2000, Number(yearMatch[1])))
+    : new Date().getFullYear();
+
+  const firstParagraph = allBlocks.find((b) => b.type === 'paragraph') as
+    | { type: 'paragraph'; text: string }
+    | undefined;
+  const documentTitle = clampString(
+    resolveFootnoteTokens(hpfTitle || firstParagraph?.text || baseName),
+    300
+  );
+
+  // Split blocks by [일련번호: 숫자]
+  interface CaseGroup {
+    caseNumber: string;
+    blocks: ContentBlock[];
+  }
+
+  const groups: CaseGroup[] = [];
+  let currentGroup: CaseGroup | null = null;
+
+  for (const block of allBlocks) {
+    if (block.type === 'paragraph') {
+      const serialMatch = block.text.match(SERIAL_REGEX);
+      if (serialMatch) {
+        if (currentGroup) groups.push(currentGroup);
+        currentGroup = {
+          caseNumber: `일련번호: ${serialMatch[1]}`,
+          blocks: [],
+        };
+        const remainder = block.text.replace(SERIAL_REGEX, '').trim();
+        if (remainder) {
+          currentGroup.blocks.push({
+            type: 'paragraph',
+            text: remainder,
+            isBold: block.isBold,
+          });
+        }
+        continue;
+      }
+    }
+
+    if (currentGroup) {
+      currentGroup.blocks.push(block);
+    }
+  }
+  if (currentGroup) groups.push(currentGroup);
+
+  let cases: DraftAuditCase[] = [];
+  if (groups.length > 0) {
+    cases = groups.map((g, i) =>
+      parseSingleCaseBlock(
+        g.caseNumber,
+        g.blocks,
+        walkCtx.footnotesByUid,
+        auditYear,
+        `${documentTitle} (${i + 1})`
+      )
+    );
+  } else {
+    cases = [
+      parseSingleCaseBlock(
+        '일련번호: 1',
+        allBlocks,
+        walkCtx.footnotesByUid,
+        auditYear,
+        documentTitle
+      ),
+    ];
+  }
+
+  const tableCount = allBlocks.filter((b) => b.type === 'table').length;
+
+  return {
+    fileName,
+    fileSize,
+    documentTitle,
+    auditYear,
+    sectionCount: sectionPaths.length || 1,
+    tableCount,
+    footnoteCount: walkCtx.footnotesByUid.size,
+    rawText,
+    cases,
+  };
+}
+
+function escapeXml(str: string): string {
+  return str
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+function buildXmlTable(rows: string[][]): string {
+  const trXml = rows
+    .map(
+      (row) =>
+        `    <hp:tr>\n${row
+          .map(
+            (cell) =>
+              `      <hp:tc><hp:subList><hp:p><hp:run charPrIDRef="0"><hp:t>${escapeXml(
+                cell
+              )}</hp:t></hp:run></hp:p></hp:subList></hp:tc>`
+          )
+          .join('\n')}\n    </hp:tr>`
+    )
+    .join('\n');
+  return `  <hp:tbl>\n${trXml}\n  </hp:tbl>`;
+}
+
+/**
+ * Generates a valid KS X 6101 HWPX ZIP archive demonstrating:
+ * 1) Sub-title case with bold subtitles (numbered and unnumbered), tables, and footnotes
+ * 2) Standard case: 1. 업무 개요 -> 2. 관계법령 및 판단기준 -> 3. 감사결과 확인된 문제점
+ */
+export async function generateSampleHwpxBlob(): Promise<{ blob: Blob; fileName: string }> {
+  const zip = new JSZip();
+  const fileName = '2025년_감사사례집_표준양식_샘플.hwpx';
+
+  zip.file('mimetype', 'application/hwp+zip', { compression: 'STORE' });
+
+  zip.file(
+    'META-INF/manifest.xml',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0">
+  <manifest:file-entry manifest:full-path="/" manifest:media-type="application/hwp+zip"/>
+  <manifest:file-entry manifest:full-path="Contents/content.hpf" manifest:media-type="application/xml"/>
+  <manifest:file-entry manifest:full-path="Contents/header.xml" manifest:media-type="application/xml"/>
+  <manifest:file-entry manifest:full-path="Contents/section0.xml" manifest:media-type="application/xml"/>
+</manifest:manifest>`
+  );
+
+  zip.file(
+    'Contents/content.hpf',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<opf:package xmlns:opf="http://www.idpf.org/2007/opf/" version="" unique-identifier="">
+  <opf:metadata>
+    <opf:title>2025년 주요 감사사례집 (표준양식)</opf:title>
+    <opf:language>ko</opf:language>
+  </opf:metadata>
+  <opf:manifest>
+    <opf:item id="header" href="Contents/header.xml" media-type="application/xml"/>
+    <opf:item id="section0" href="Contents/section0.xml" media-type="application/xml"/>
+  </opf:manifest>
+  <opf:spine>
+    <opf:itemref idref="header"/>
+    <opf:itemref idref="section0"/>
+  </opf:spine>
+</opf:package>`
+  );
+
+  zip.file(
+    'Contents/header.xml',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<hh:head xmlns:hh="http://www.hancom.co.kr/hwpml/2011/head" xmlns:hc="http://www.hancom.co.kr/hwpml/2011/core" version="1.4" secCnt="1">
+  <hh:refList>
+    <hh:borderFills itemCnt="2">
+      <hh:borderFill id="1"><hh:fillBrush><hc:winBrush faceColor="none"/></hh:fillBrush></hh:borderFill>
+      <hh:borderFill id="2"><hh:fillBrush><hc:winBrush faceColor="#EEF2F6"/></hh:fillBrush></hh:borderFill>
+    </hh:borderFills>
+    <hh:charProperties itemCnt="2">
+      <hh:charPr id="0" height="1000"/>
+      <hh:charPr id="1" height="1000"><hh:bold/></hh:charPr>
+    </hh:charProperties>
+    <hh:paraProperties itemCnt="3">
+      <hh:paraPr id="0"><hh:align horizontal="LEFT"/></hh:paraPr>
+      <hh:paraPr id="1"><hh:align horizontal="CENTER"/></hh:paraPr>
+      <hh:paraPr id="2"><hh:align horizontal="RIGHT"/></hh:paraPr>
+    </hh:paraProperties>
+  </hh:refList>
+</hh:head>`
+  );
+
+  const sectionXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<hs:sec xmlns:hs="http://www.hancom.co.kr/hwpml/2011/section" xmlns:hp="http://www.hancom.co.kr/hwpml/2011/paragraph">
+  <hp:p><hp:run charPrIDRef="1"><hp:t>2025년 주요 감사사례집</hp:t></hp:run></hp:p>
+
+  <hp:p><hp:run charPrIDRef="1"><hp:t>[일련번호: 1]</hp:t></hp:run></hp:p>
+  <hp:p><hp:run charPrIDRef="1"><hp:t>제 목 기간제근로자 채용업무 부적정</hp:t></hp:run></hp:p>
+  <hp:p><hp:run charPrIDRef="1"><hp:t>1. 업무 개요</hp:t></hp:run></hp:p>
+  <hp:p><hp:run charPrIDRef="0"><hp:t>해당 기관은 2024년도 기간제 근로자 공개채용 계획을 수립하여 서류 및 면접시험을 거쳐 채용을 진행하였다.</hp:t></hp:run></hp:p>
+  <hp:p><hp:run charPrIDRef="1"><hp:t>2. 기간제근로자 채용공고 및 구비서류 징구 부적정</hp:t></hp:run></hp:p>
+  <hp:p><hp:run charPrIDRef="1"><hp:t>가. 관계법령 및 판단기준</hp:t></hp:run></hp:p>
+  <hp:p><hp:run charPrIDRef="0"><hp:t>「공무직 및 기간제근로자 관리규정」 제7조에 따르면 채용공고 시 서류·면접시험 배점비율을 명시하고, 최종 합격자로부터 필수 구비서류를 징구하여야 합니다.</hp:t><hp:ctrl><hp:footNote number="1"><hp:subList><hp:p><hp:run charPrIDRef="0"><hp:t>「지방공무원 인사분야 통합지침」 및 표준 채용관리 매뉴얼 준용</hp:t></hp:run></hp:p></hp:subList></hp:footNote></hp:ctrl></hp:run></hp:p>
+  <hp:p><hp:run charPrIDRef="1"><hp:t>나. 감사결과 확인된 문제점</hp:t></hp:run></hp:p>
+  <hp:p><hp:run charPrIDRef="0"><hp:t>그런데 해당 부서에서는 [표 1]과 같이 기간제근로자 채용공고 시 서류 및 면접시험 배점비율을 명시하지 않았으며, 채용 시 갖추어야 할 구비서류를 징구하지 않은 사실이 있습니다.</hp:t></hp:run></hp:p>
+  <hp:p><hp:run charPrIDRef="1"><hp:t>[표 1] 기간제근로자 채용공고 및 구비서류 징구 현황</hp:t></hp:run></hp:p>
+  <hp:p><hp:run charPrIDRef="0"><hp:t>(단위: 명, 2026. 2. 25. 기준)</hp:t></hp:run></hp:p>
+${buildXmlTable([
+  ['채용건명', '배점비율 명시 여부', '구비서류 미징구 내역', '비고'],
+  ['행정보조 기간제 채용', '미명시', '자격증 사본 및 경력증명서 미징구', '2명'],
+  ['시설관리 기간제 채용', '미명시', '채용신체검사서 미징구', '1명'],
+])}
+  <hp:p><hp:run charPrIDRef="1"><hp:t>기간제근로 채용서류 처리에 관한 사항</hp:t></hp:run></hp:p>
+  <hp:p><hp:run charPrIDRef="1"><hp:t>가. 관계법령 및 판단기준</hp:t></hp:run></hp:p>
+  <hp:p><hp:run charPrIDRef="0"><hp:t>「채용절차의 공정화에 관한 법률」 제11조에 따라 구직자의 채용서류 반환 청구 기간 안내 및 개인정보 파기 절차를 준수하여야 합니다.</hp:t></hp:run></hp:p>
+  <hp:p><hp:run charPrIDRef="1"><hp:t>나. 감사결과 확인된 문제점</hp:t></hp:run></hp:p>
+  <hp:p><hp:run charPrIDRef="0"><hp:t>불합격자 채용서류 반환 안내를 누락하고 법정 보관기간이 경과한 응시원서를 파기하지 않은 채 캐비닛에 방치하였습니다.</hp:t></hp:run></hp:p>
+  <hp:p><hp:run charPrIDRef="1"><hp:t>4. 조치할 사항</hp:t></hp:run></hp:p>
+  <hp:p><hp:run charPrIDRef="0"><hp:t>앞으로 기간제근로자 채용 시 배점비율 명시 및 채용서류 반환·파기 절차를 철저히 준수하시기 바랍니다.</hp:t></hp:run></hp:p>
+
+  <hp:p><hp:run charPrIDRef="1"><hp:t>[일련번호: 2]</hp:t></hp:run></hp:p>
+  <hp:p><hp:run charPrIDRef="1"><hp:t>제 목 연가보상비 지급 부적정</hp:t></hp:run></hp:p>
+  <hp:p><hp:run charPrIDRef="1"><hp:t>1. 업무 개요</hp:t></hp:run></hp:p>
+  <hp:p><hp:run charPrIDRef="0"><hp:t>소속 공무원에 대한 연가보상비 지급 업무를 수행하였다.</hp:t></hp:run></hp:p>
+  <hp:p><hp:run charPrIDRef="1"><hp:t>2. 관계법령 및 판단기준</hp:t></hp:run></hp:p>
+  <hp:p><hp:run charPrIDRef="0"><hp:t>「지방공무원 수당 등에 관한 규정」 제18조의5에 따라 연가보상비는 미사용 연가일수 범위 내에서 정당하게 산정·지급하여야 합니다.</hp:t><hp:ctrl><hp:footNote number="1"><hp:subList><hp:p><hp:run charPrIDRef="0"><hp:t>연가보상비 산정 기준: (월봉급액 × 86%) ÷ 30 × 지급일수</hp:t></hp:run></hp:p></hp:subList></hp:footNote></hp:ctrl></hp:run></hp:p>
+  <hp:p><hp:run charPrIDRef="1"><hp:t>3. 감사결과 확인된 문제점</hp:t></hp:run></hp:p>
+  <hp:p><hp:run charPrIDRef="0"><hp:t>그런데 [표 2]와 같이 공가 및 병가 일수를 연가 사용일수에서 공제하지 않아 연가보상비를 과다 지급한 사실이 있습니다.</hp:t></hp:run></hp:p>
+  <hp:p><hp:run charPrIDRef="1"><hp:t>[표 2] 연가보상비 과다 지급 내역</hp:t></hp:run></hp:p>
+  <hp:p><hp:run charPrIDRef="0"><hp:t>(단위: 일, 원)</hp:t></hp:run></hp:p>
+  <hp:tbl rowCnt="5" colCnt="6">
+    <hp:tr>
+      <hp:tc header="1" borderFillIDRef="2"><hp:cellAddr colAddr="0" rowAddr="0"/><hp:cellSpan colSpan="1" rowSpan="2"/><hp:cellSz width="1200" height="800"/><hp:subList><hp:p paraPrIDRef="1"><hp:run charPrIDRef="1"><hp:t>소속</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+      <hp:tc header="1" borderFillIDRef="2"><hp:cellAddr colAddr="1" rowAddr="0"/><hp:cellSpan colSpan="1" rowSpan="2"/><hp:cellSz width="1000" height="800"/><hp:subList><hp:p paraPrIDRef="1"><hp:run charPrIDRef="1"><hp:t>성명</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+      <hp:tc header="1" borderFillIDRef="2"><hp:cellAddr colAddr="2" rowAddr="0"/><hp:cellSpan colSpan="3" rowSpan="1"/><hp:cellSz width="3600" height="400"/><hp:subList><hp:p paraPrIDRef="1"><hp:run charPrIDRef="1"><hp:t>연가보상비 지급 현황</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+      <hp:tc header="1" borderFillIDRef="2"><hp:cellAddr colAddr="5" rowAddr="0"/><hp:cellSpan colSpan="1" rowSpan="2"/><hp:cellSz width="1600" height="800"/><hp:subList><hp:p paraPrIDRef="1"><hp:run charPrIDRef="1"><hp:t>비고</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+    </hp:tr>
+    <hp:tr>
+      <hp:tc header="1" borderFillIDRef="2"><hp:cellAddr colAddr="2" rowAddr="1"/><hp:cellSpan colSpan="1" rowSpan="1"/><hp:cellSz width="1200" height="400"/><hp:subList><hp:p paraPrIDRef="1"><hp:run charPrIDRef="1"><hp:t>정당 지급액</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+      <hp:tc header="1" borderFillIDRef="2"><hp:cellAddr colAddr="3" rowAddr="1"/><hp:cellSpan colSpan="1" rowSpan="1"/><hp:cellSz width="1200" height="400"/><hp:subList><hp:p paraPrIDRef="1"><hp:run charPrIDRef="1"><hp:t>실제 지급액</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+      <hp:tc header="1" borderFillIDRef="2"><hp:cellAddr colAddr="4" rowAddr="1"/><hp:cellSpan colSpan="1" rowSpan="1"/><hp:cellSz width="1200" height="400"/><hp:subList><hp:p paraPrIDRef="1"><hp:run charPrIDRef="1"><hp:t>과다 지급액</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+    </hp:tr>
+    <hp:tr>
+      <hp:tc borderFillIDRef="1"><hp:cellAddr colAddr="0" rowAddr="2"/><hp:cellSpan colSpan="1" rowSpan="1"/><hp:cellSz width="1200" height="400"/><hp:subList><hp:p paraPrIDRef="1"><hp:run charPrIDRef="0"><hp:t>총무과</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+      <hp:tc borderFillIDRef="1"><hp:cellAddr colAddr="1" rowAddr="2"/><hp:cellSpan colSpan="1" rowSpan="1"/><hp:cellSz width="1000" height="400"/><hp:subList><hp:p paraPrIDRef="1"><hp:run charPrIDRef="0"><hp:t>김○○</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+      <hp:tc borderFillIDRef="1"><hp:cellAddr colAddr="2" rowAddr="2"/><hp:cellSpan colSpan="1" rowSpan="1"/><hp:cellSz width="1200" height="400"/><hp:subList><hp:p paraPrIDRef="2"><hp:run charPrIDRef="0"><hp:t>1,120,000</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+      <hp:tc borderFillIDRef="1"><hp:cellAddr colAddr="3" rowAddr="2"/><hp:cellSpan colSpan="1" rowSpan="1"/><hp:cellSz width="1200" height="400"/><hp:subList><hp:p paraPrIDRef="2"><hp:run charPrIDRef="0"><hp:t>1,350,000</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+      <hp:tc borderFillIDRef="1"><hp:cellAddr colAddr="4" rowAddr="2"/><hp:cellSpan colSpan="1" rowSpan="1"/><hp:cellSz width="1200" height="400"/><hp:subList><hp:p paraPrIDRef="2"><hp:run charPrIDRef="0"><hp:t>230,000</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+      <hp:tc borderFillIDRef="1"><hp:cellAddr colAddr="5" rowAddr="2"/><hp:cellSpan colSpan="1" rowSpan="1"/><hp:cellSz width="1600" height="400"/><hp:subList><hp:p paraPrIDRef="0"><hp:run charPrIDRef="0"><hp:t>2일 과다 산정</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+    </hp:tr>
+    <hp:tr>
+      <hp:tc borderFillIDRef="2"><hp:cellAddr colAddr="0" rowAddr="3"/><hp:cellSpan colSpan="2" rowSpan="1"/><hp:cellSz width="2200" height="400"/><hp:subList><hp:p paraPrIDRef="1"><hp:run charPrIDRef="1"><hp:t>합계</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+      <hp:tc borderFillIDRef="2"><hp:cellAddr colAddr="2" rowAddr="3"/><hp:cellSpan colSpan="1" rowSpan="1"/><hp:cellSz width="1200" height="400"/><hp:subList><hp:p paraPrIDRef="2"><hp:run charPrIDRef="1"><hp:t>1,120,000</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+      <hp:tc borderFillIDRef="2"><hp:cellAddr colAddr="3" rowAddr="3"/><hp:cellSpan colSpan="1" rowSpan="1"/><hp:cellSz width="1200" height="400"/><hp:subList><hp:p paraPrIDRef="2"><hp:run charPrIDRef="1"><hp:t>1,350,000</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+      <hp:tc borderFillIDRef="2"><hp:cellAddr colAddr="4" rowAddr="3"/><hp:cellSpan colSpan="1" rowSpan="1"/><hp:cellSz width="1200" height="400"/><hp:subList><hp:p paraPrIDRef="2"><hp:run charPrIDRef="1"><hp:t>230,000</hp:t></hp:run></hp:p></hp:subList></hp:tc>
+      <hp:tc borderFillIDRef="2"><hp:cellAddr colAddr="5" rowAddr="3"/><hp:cellSpan colSpan="1" rowSpan="1"/><hp:cellSz width="1600" height="400"/><hp:subList><hp:p paraPrIDRef="0"><hp:run charPrIDRef="0"><hp:t></hp:t></hp:run></hp:p></hp:subList></hp:tc>
+    </hp:tr>
+  </hp:tbl>
+  <hp:p><hp:run charPrIDRef="1"><hp:t>4. 조치할 사항</hp:t></hp:run></hp:p>
+  <hp:p><hp:run charPrIDRef="0"><hp:t>과다 지급된 연가보상비 230,000원을 회수 조치하시기 바랍니다.</hp:t></hp:run></hp:p>
+</hs:sec>`;
+
+  zip.file('Contents/section0.xml', sectionXml);
+  zip.file('Preview/PrvText.txt', '2025년 주요 감사사례집 샘플');
+
+  const blob = await zip.generateAsync({ type: 'blob' });
+  return { blob, fileName };
+}
