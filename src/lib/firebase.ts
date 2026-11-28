@@ -80,9 +80,35 @@ export async function testConnection(): Promise<void> {
 
 testConnection();
 
+export function formatFirebaseAuthError(error: unknown): Error {
+  const code =
+    typeof error === 'object' && error !== null && 'code' in error
+      ? String((error as { code?: unknown }).code || '')
+      : '';
+  const msg = error instanceof Error ? error.message : String(error);
+
+  if (code === 'auth/unauthorized-domain' || msg.includes('auth/unauthorized-domain')) {
+    const host = typeof window !== 'undefined' ? window.location.hostname : '';
+    return new Error(
+      `현재 접속 도메인(${host || '현재 도메인'})이 Firebase 인증 승인 도메인에 등록되지 않았습니다. Firebase Console(${firebaseConfig.projectId}) > Authentication > Settings > 승인된 도메인에 '${host}'를 추가해 주세요.`
+    );
+  }
+  if (code === 'auth/popup-blocked' || msg.includes('auth/popup-blocked')) {
+    return new Error('브라우저에서 로그인 팝업이 차단되었습니다. 팝업 차단을 해제한 뒤 다시 시도해 주세요.');
+  }
+  if (code === 'auth/popup-closed-by-user' || msg.includes('auth/popup-closed-by-user')) {
+    return new Error('로그인 창이 닫혔습니다. 다시 시도해 주세요.');
+  }
+  return error instanceof Error ? error : new Error('Google 로그인 중 오류가 발생했습니다.');
+}
+
 export async function signInWithGoogle(): Promise<User> {
-  const result = await signInWithPopup(auth, googleProvider);
-  return result.user;
+  try {
+    const result = await signInWithPopup(auth, googleProvider);
+    return result.user;
+  } catch (error) {
+    throw formatFirebaseAuthError(error);
+  }
 }
 
 export async function signOutUser(): Promise<void> {

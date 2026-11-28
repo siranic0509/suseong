@@ -30,6 +30,7 @@ function MainApp() {
   const [isBootstrapAdmin, setIsBootstrapAdmin] = useState(false);
   const [authLoading, setAuthLoading] = useState(true);
   const [authBusy, setAuthBusy] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
 
   // Data State
   const [publishedCases, setPublishedCases] = useState<AuditCaseRecord[]>([]);
@@ -107,6 +108,7 @@ function MainApp() {
 
   const handleHeaderAuthClick = async () => {
     setAuthBusy(true);
+    setAuthError(null);
     try {
       if (user) {
         await signOutUser();
@@ -116,6 +118,10 @@ function MainApp() {
       } else {
         await signInWithGoogle();
       }
+    } catch (err) {
+      setAuthError(
+        err instanceof Error ? err.message : 'Google 로그인 중 오류가 발생했습니다.'
+      );
     } finally {
       setAuthBusy(false);
     }
@@ -187,6 +193,21 @@ function MainApp() {
           </div>
         </div>
       </header>
+
+      {authError && (
+        <div className="bg-red-50 border-b border-red-200 text-red-900 px-4 py-3 text-xs">
+          <div className="max-w-[1380px] mx-auto flex items-center justify-between gap-4">
+            <span>{authError}</span>
+            <button
+              type="button"
+              onClick={() => setAuthError(null)}
+              className="px-2 py-0.5 text-red-700 hover:text-red-950 font-medium shrink-0"
+            >
+              닫기
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Main Viewport */}
       <main className="flex-1">

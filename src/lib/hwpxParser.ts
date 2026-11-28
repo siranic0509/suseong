@@ -318,10 +318,30 @@ function parseHeaderStyles(headerXml: string): {
   const paraAlignById = new Map<string, TextAlign>();
   const styleParaPrById = new Map<string, string>();
   const shadedBorderFillIds = new Set<string>();
+  const boldHangulFontIds = new Set<string>();
 
   try {
     const doc = new DOMParser().parseFromString(headerXml, 'application/xml');
     const allEls = Array.from(doc.getElementsByTagName('*'));
+
+    for (const el of allEls) {
+      if (el.localName === 'fontface' && (el.getAttribute('lang') || '').toUpperCase() === 'HANGUL') {
+        const fontEls = Array.from(el.getElementsByTagName('*')).filter(
+          (sub) => sub.localName === 'font'
+        );
+        for (const f of fontEls) {
+          const id = f.getAttribute('id');
+          const face = (f.getAttribute('face') || '').toLowerCase();
+          if (
+            id &&
+            /(?:bold|semibold|demibold|heavy|extrabold|black|헤드라인|견고딕|태고딕|굵은|제목|엑스포)/i.test(face)
+          ) {
+            boldHangulFontIds.add(id);
+          }
+        }
+      }
+    }
+
     for (const el of allEls) {
       if (el.localName === 'charPr') {
         const id = el.getAttribute('id');
@@ -338,7 +358,15 @@ function parseHeaderStyles(headerXml: string): {
           const val = boldChild.getAttribute('val');
           if (val !== '0' && val !== 'false') {
             boldCharPrIds.add(id);
+            continue;
           }
+        }
+        const fontRefChild = Array.from(el.childNodes).find(
+          (c) => c.nodeType === Node.ELEMENT_NODE && (c as Element).localName === 'fontRef'
+        ) as Element | undefined;
+        const hangulFontId = fontRefChild?.getAttribute('hangul') || '';
+        if (hangulFontId && boldHangulFontIds.has(hangulFontId)) {
+          boldCharPrIds.add(id);
         }
       } else if (el.localName === 'paraPr') {
         const id = el.getAttribute('id');
@@ -688,22 +716,72 @@ function extractTableNode(tblNode: Element, ctx: WalkContext): ContentBlock[] {
   if (
     rawRows.length === 1 &&
     rawRows[0].length === 1 &&
-    rawRows[0][0].blocks.length === 1 &&
-    rawRows[0][0].blocks[0].type === 'paragraph' &&
-    rawRows[0][0].blocks[0].text.length <= 200
+    rawRows[0][0].blocks.length >= 1 &&
+    rawRows[0][0].blocks.every((b) => b.type === 'paragraph')
   ) {
-    return [...captionBlocks, rawRows[0][0].blocks[0]];
+    const cellParas = rawRows[0][0].blocks as Array<{
+      type: 'paragraph';
+      text: string;
+      isBold?: boolean;
+      align?: TextAlign;
+    }>;
+    if (cellParas.length === 1 && cellParas[0].text.length <= 200) {
+      return [...captionBlocks, cellParas[0]];
+    }
+    const joinedText = cellParas.map((p) => p.text.trim()).filter(Boolean).join(' ');
+    if (
+      cellParas.length <= 2 &&
+      joinedText.length > 0 &&
+      joinedText.length <= 150 &&
+      !cellParas.some((p) => isSentenceEnding(p.text))
+    ) {
+      return [
+        ...captionBlocks,
+        {
+          type: 'paragraph',
+          text: joinedText,
+          isBold: cellParas.every((p) => Boolean(p.isBold)),
+          align: cellParas[0].align,
+        },
+      ];
+    }
   }
 
-  // Handle 1-row '조치할 사항' box
-  if (rawRows.length === 1 && rawRows[0].length <= 2) {
+  // Handle 1-row '조치할 사항' box or 1-row [marker | subtitle] box
+  if (rawRows.length === 1 && rawRows[0].length === 2) {
     const col0Text = rawRows[0][0].text.replace(/\s+/g, ' ').trim();
-    if (/^(?:(?:[□■○●◎◇◈▪▫▶▷◆‣⁃☞※\-*①-⑩]|[ⅠⅡⅢⅣⅤⅥⅦⅧⅨⅩ]+\.|\d+\.|\(\d+\)|\d+\)|[가-힣]\.|\([가-힣]\)|[가-힣]\))\s*)?(?:\[|【|<)?\s*조\s*치\s*할\s*사\s*항\s*(?:\]|】|>)?(?:\s|$|[:：(\[\-·ㆍ])/.test(col0Text)) {
+    const col1Text = rawRows[0][1].text.replace(/\s+/g, ' ').trim();
+    if (ACTION_HEADER_REGEX.test(col0Text)) {
       return [
         ...captionBlocks,
         { type: 'paragraph', text: col0Text, isBold: true },
         ...(rawRows[0][1]?.blocks || []),
       ];
+    }
+    if (
+      !rawRows[0][0].isHeaderAttr &&
+      !rawRows[0][1].isHeaderAttr &&
+      col0Text.length > 0 &&
+      col0Text.length <= 20 &&
+      col1Text.length > 0 &&
+      col1Text.length <= 150 &&
+      rawRows[0][1].blocks.every((b) => b.type === 'paragraph') &&
+      !isSentenceEnding(col1Text) &&
+      (/^(?:\d+\.?|\(\d+\)|\d+\)|[가-힣]\.|\([가-힣]\)|[가-힣]\)|[□■▶◆○◦▪▫●◇◈▷▸•‣⁃☞①-⑳]|소제목\s*\d*\s*[:：]?)$/.test(col0Text))
+    ) {
+      return [
+        ...captionBlocks,
+        {
+          type: 'paragraph',
+          text: `${col0Text} ${col1Text}`,
+          isBold: rawRows[0][1].blocks.some((b) => b.type === 'paragraph' && Boolean(b.isBold)),
+        },
+      ];
+    }
+  } else if (rawRows.length === 1 && rawRows[0].length === 1) {
+    const col0Text = rawRows[0][0].text.replace(/\s+/g, ' ').trim();
+    if (ACTION_HEADER_REGEX.test(col0Text)) {
+      return [...captionBlocks, { type: 'paragraph', text: col0Text, isBold: true }];
     }
   }
 
@@ -712,15 +790,15 @@ function extractTableNode(tblNode: Element, ctx: WalkContext): ContentBlock[] {
   let formSignalCount = 0;
   for (const rowCells of rawRows) {
     const firstCellText = (rowCells[0]?.text || '').replace(/\s+/g, ' ').trim();
-    if (/\[\s*일련번호\s*[:：]\s*\d+/.test(firstCellText)) {
+    if (SERIAL_REGEX.test(firstCellText)) {
       hasSerialSignal = true;
       formSignalCount += 1;
     } else if (
-      /^제\s+목(?:\s|$)/.test(firstCellText) ||
-      /^(?:\d+\.|[가-힣]\.)?\s*업\s*무\s*개\s*요(?:\s|$)/.test(firstCellText) ||
-      /^(?:\d+\.|[가-힣]\.)?\s*관\s*계\s*법\s*령\s*및\s*판\s*단\s*기\s*준/.test(firstCellText) ||
-      /^(?:\d+\.|[가-힣]\.)?\s*감\s*사\s*결\s*과\s*확\s*인\s*된\s*문\s*제\s*점/.test(firstCellText) ||
-      /^(?:\d+\.|[가-힣]\.)?\s*조\s*치\s*할\s*사\s*항(?:\s|$)/.test(firstCellText)
+      TITLE_LINE_REGEX.test(firstCellText) ||
+      OVERVIEW_HEADER_REGEX.test(firstCellText) ||
+      LEGAL_HEADER_REGEX.test(firstCellText) ||
+      FINDING_HEADER_REGEX.test(firstCellText) ||
+      ACTION_HEADER_REGEX.test(firstCellText)
     ) {
       formSignalCount += 1;
     }
@@ -734,29 +812,33 @@ function extractTableNode(tblNode: Element, ctx: WalkContext): ContentBlock[] {
       const col1Blocks = rowCells[1]?.blocks || [];
       const col1Text = (rowCells[1]?.text || '').trim();
 
-      if (/\[\s*일련번호\s*[:：]\s*\d+/.test(col0Text)) {
-        formFlattenedBlocks.push({ type: 'paragraph', text: col0Text, isBold: true });
-        if (col1Text) {
-          formFlattenedBlocks.push(...col1Blocks);
+      if (SERIAL_REGEX.test(col0Text)) {
+        if (rowCells.length === 1 && rowCells[0].blocks.length > 1) {
+          formFlattenedBlocks.push(...rowCells[0].blocks);
+        } else {
+          formFlattenedBlocks.push({ type: 'paragraph', text: col0Text, isBold: true });
+          if (col1Text) {
+            formFlattenedBlocks.push(...col1Blocks);
+          }
         }
-      } else if (/^제\s+목(?:\s*[:：]?\s*(.*))?$/.test(col0Text)) {
-        const inlineVal = col0Text.replace(/^제\s+목\s*[:：]?\s*/, '').trim();
+      } else if (/^제\s*목(?:\s*[:：]?\s*(.*))?$/.test(col0Text)) {
+        const inlineVal = col0Text.replace(/^제\s*목\s*[:：]?\s*/, '').trim();
         const titleVal = inlineVal || col1Text;
         if (titleVal) {
           formFlattenedBlocks.push({ type: 'paragraph', text: `제 목 ${titleVal}`, isBold: true });
         }
-      } else if (/^(?:\d+\.|[가-힣]\.)?\s*업\s*무\s*개\s*요/.test(col0Text)) {
-        formFlattenedBlocks.push({ type: 'paragraph', text: col0Text, isBold: true });
-        formFlattenedBlocks.push(...col1Blocks);
-      } else if (/^(?:\d+\.|[가-힣]\.)?\s*관\s*계\s*법\s*령\s*및\s*판\s*단\s*기\s*준/.test(col0Text)) {
-        formFlattenedBlocks.push({ type: 'paragraph', text: col0Text, isBold: true });
-        formFlattenedBlocks.push(...col1Blocks);
-      } else if (/^(?:\d+\.|[가-힣]\.)?\s*감\s*사\s*결\s*과\s*확\s*인\s*된\s*문\s*제\s*점/.test(col0Text)) {
-        formFlattenedBlocks.push({ type: 'paragraph', text: col0Text, isBold: true });
-        formFlattenedBlocks.push(...col1Blocks);
-      } else if (/^(?:\d+\.|[가-힣]\.)?\s*조\s*치\s*할\s*사\s*항/.test(col0Text)) {
-        formFlattenedBlocks.push({ type: 'paragraph', text: col0Text, isBold: true });
-        formFlattenedBlocks.push(...col1Blocks);
+      } else if (
+        OVERVIEW_HEADER_REGEX.test(col0Text) ||
+        LEGAL_HEADER_REGEX.test(col0Text) ||
+        FINDING_HEADER_REGEX.test(col0Text) ||
+        ACTION_HEADER_REGEX.test(col0Text)
+      ) {
+        if (rowCells.length === 1 && rowCells[0].blocks.length > 1) {
+          formFlattenedBlocks.push(...rowCells[0].blocks);
+        } else {
+          formFlattenedBlocks.push({ type: 'paragraph', text: col0Text, isBold: true });
+          formFlattenedBlocks.push(...col1Blocks);
+        }
       } else {
         for (const c of rowCells) {
           formFlattenedBlocks.push(...c.blocks);
@@ -880,9 +962,29 @@ function walkContainer(
     if (el.localName === 'p') {
       const { text, isBold, align } = extractParagraphDirectInfo(el, ctx);
       if (text) {
-        for (const subLine of text.split('\n')) {
-          if (subLine.trim()) {
-            blocks.push({ type: 'paragraph', text: subLine.trim(), isBold, align });
+        const rawLines = text.split('\n').map((s) => s.trim()).filter(Boolean);
+        const containsStructuredBoundary = rawLines.some(
+          (l) =>
+            SERIAL_REGEX.test(l) ||
+            TITLE_LINE_REGEX.test(l) ||
+            OVERVIEW_HEADER_REGEX.test(l) ||
+            LEGAL_HEADER_REGEX.test(l) ||
+            FINDING_HEADER_REGEX.test(l) ||
+            ACTION_HEADER_REGEX.test(l) ||
+            TABLE_CAPTION_REGEX.test(l) ||
+            UNIT_OR_NOTE_LINE_REGEX.test(l)
+        );
+        if (
+          isBold &&
+          rawLines.length > 1 &&
+          !containsStructuredBoundary &&
+          text.length <= 160 &&
+          !isSentenceEnding(text)
+        ) {
+          blocks.push({ type: 'paragraph', text: rawLines.join(' '), isBold, align });
+        } else {
+          for (const subLine of rawLines) {
+            blocks.push({ type: 'paragraph', text: subLine, isBold, align });
           }
         }
       }
@@ -922,40 +1024,138 @@ function walkContainer(
   }
 }
 
+const HEADER_PREFIX_PATTERN =
+  '(?:[□■○●◎◇◈▪▫▶▷◆▸‣⁃☞※•◦\\-*ㅇ①-⑳]|[ⅠⅡⅢⅣⅤⅥⅦⅧⅨⅩ]+\\.|\\d+\\.|\\(\\d+\\)|\\d+\\)|[가-힣]\\.|\\([가-힣]\\)|[가-힣]\\))';
 const SERIAL_REGEX = /\[\s*일련번호\s*[:：]\s*(\d+(?:-\d+)?)\s*\]/;
-const TITLE_LINE_REGEX = /^제\s+목\s*[:：]?\s*(.+)$/;
-const OVERVIEW_HEADER_REGEX = /^(?:[□○◦•▪▶◆\-*]|\d+\.|\(\d+\)|[가-힣]\.)?\s*업\s*무\s*개\s*요(?:\s*[:：].*)?$/;
-const LEGAL_HEADER_REGEX = /^(?:([□○◦•▪▶◆\-*]|\d+\.|\(\d+\)|[가-힣]\.)\s*)?관\s*계\s*법\s*령\s*및\s*판\s*단\s*기\s*준\s*\d*\s*[:：]?\s*(.*)$/;
-const FINDING_HEADER_REGEX = /^(?:([□○◦•▪▶◆\-*]|\d+\.|\(\d+\)|[가-힣]\.)\s*)?감\s*사\s*결\s*과\s*확\s*인\s*된\s*문\s*제\s*점\s*\d*\s*[:：]?\s*(.*)$/;
-const ACTION_HEADER_REGEX =
-  /^(?:(?:[□■○●◎◇◈▪▫▶▷◆‣⁃☞※\-*①-⑩]|[ⅠⅡⅢⅣⅤⅥⅦⅧⅨⅩ]+\.|\d+\.|\(\d+\)|\d+\)|[가-힣]\.|\([가-힣]\)|[가-힣]\))\s*)?(?:\[|【|<)?\s*조\s*치\s*할\s*사\s*항\s*(?:\]|】|>)?(?:\s|$|[:：(\[\-·ㆍ])/;
+const TITLE_LINE_REGEX = /^(?:제\s+목\s*[:：]?\s*(.+)|제목\s*[:：]\s*(.+))$/;
+const OVERVIEW_HEADER_REGEX = new RegExp(
+  `^(?:${HEADER_PREFIX_PATTERN}\\s*)?(?:\\[|【|<|\\(|「|『)?\\s*업\\s*무\\s*개\\s*요\\s*(?:\\]|】|>|\\)|」|』)?(?:\\s*[:：\\-–—].*|\\s*)$`
+);
+const LEGAL_HEADER_REGEX = new RegExp(
+  `^(?:(${HEADER_PREFIX_PATTERN})\\s*)?(?:\\[|【|<|\\(|「|『)?\\s*관\\s*[계련]\\s*법\\s*령\\s*(?:(?:및|·|,)\\s*판\\s*단\\s*기\\s*준|\\(\\s*판\\s*단\\s*기\\s*준\\s*\\))\\s*(?:\\]|】|>|\\)|」|』)?\\s*\\d*(?:\\s*[:：\\-–—]\\s*(.*)|(?:\\s*\\([^)]*\\))?(?:\\s*(?:⟪FN:\\d+:\\d+⟫|\\[주\\d+\\]))*\\s*)$`
+);
+const FINDING_HEADER_REGEX = new RegExp(
+  `^(?:(${HEADER_PREFIX_PATTERN})\\s*)?(?:\\[|【|<|\\(|「|『)?\\s*감\\s*사\\s*결\\s*과\\s*확\\s*인\\s*된\\s*문\\s*제\\s*점\\s*(?:\\]|】|>|\\)|」|』)?\\s*\\d*(?:\\s*[:：\\-–—]\\s*(.*)|(?:\\s*\\([^)]*\\))?(?:\\s*(?:⟪FN:\\d+:\\d+⟫|\\[주\\d+\\]))*\\s*)$`
+);
+const ACTION_HEADER_REGEX = new RegExp(
+  `^(?:${HEADER_PREFIX_PATTERN}\\s*)?(?:\\[|【|<|\\(|「|『)?\\s*조\\s*치\\s*할\\s*사\\s*항\\s*(?:\\]|】|>|\\)|」|』)?(?:\\s|$|[:：(\\[\\-·ㆍ])`
+);
 const EXPLICIT_SUBTITLE_REGEX = /^(?:소제목\s*\d*\s*[:：]\s*(.+)|【\s*소제목\s*\d*\s*】\s*(.+))$/;
-const NUMBERED_OR_BULLETED_HEADING_REGEX = /^(?:([1-9]\d?)\.\s+|([1-9]\d?)\)\s+|\(([1-9]\d?)\)\s+|([□■▶◆○◦•▪‣☞\-])\s+)(.+)$/;
-const TABLE_CAPTION_REGEX = /^(?:\[\s*표\s*\d+[^\]]*\]|<\s*표\s*\d+[^>]*>|\(\s*표\s*\d+[^)]*\)|표\s*\d+\s*[:：.>])/;
-const UNIT_OR_NOTE_LINE_REGEX = /^(?:[\(\[]\s*(?:단위\s*[:：]|(?:\d{4}\s*[.\-년]\s*\d{1,2}\s*[.\-월]\s*(?:\d{1,2}\s*[.\-일]?)?|기준일\s*[:：]).*(?:기준|현재))\s*.*[\)\]]|단위\s*[:：]\s*[^\n]{1,40}|※|주\s*\d*\s*[:：)])/;
+const NUMBERED_OR_BULLETED_HEADING_REGEX =
+  /^(?:([1-9]\d?)\.(?!\d)\s*|([1-9]\d?)\)\s*|\(([1-9]\d?)\)\s*|([가-하])\.\s*|([가-하])\)\s*|\(([가-하])\)\s*|([①-⑳])\s*|([□■▶◆○◦▪▫●◇◈▷▸])\s*|[•‣⁃☞\-]\s+)(.+)$/;
+const STRONG_HEADING_PREFIX_REGEX =
+  /^(?:([1-9]\d?)\.(?!\d)\s*|([1-9]\d?)\)\s*|\(([1-9]\d?)\)\s*|([가-하])\.\s*|([가-하])\)\s*|\(([가-하])\)\s*|([①-⑳])\s*|([□■▶◆○●◇◈▷▸])\s*)\S/;
+const BARE_SUBTITLE_MARKER_REGEX =
+  /^(?:소제목\s*\d*\s*[:：]?|【\s*소제목\s*\d*\s*】|\[\s*소제목\s*\d*\s*\]|\d+\.(?!\d)|\d+\)|\(\d+\)|[가-하]\.|[가-하]\)|\([가-하]\)|[①-⑳]|[□■▶◆○●◇◈▷▸])$/;
+const HANGING_PHRASE_END_REGEX = /(?:시|및|관한|대한|따른|위한|관련|등의|,|\([^)]*)$/;
+const TABLE_CAPTION_REGEX = /^(?:\[\s*(?:표|그림|붙임|참고|별표)(?:\s*\d+)?[^\]]*\]|<\s*(?:표|그림)[^>]*>|【\s*(?:표|그림)[^】]*】|\(\s*표\s*\d+[^)]*\)|표\s*\d+\s*[:：.>])/;
+const UNIT_OR_NOTE_LINE_REGEX = /^(?:[\(\[]\s*(?:단위\s*[:：]|(?:\d{4}\s*[.\-년]\s*\d{1,2}\s*[.\-월]\s*(?:\d{1,2}\s*[.\-일]?)?|기준일\s*[:：]).*(?:기준|현재))\s*.*[\)\]]|(?:단위|출처|참고|비고)\s*[:：]\s*[^\n]{1,60}|※|주\s*\d*\s*[:：)])/;
 const SENTENCE_ENDING_REGEX = /(?:다|요|음|함|임|됨|니다)\.?(?:\s*(?:⟪FN:\d+:\d+⟫|\[주\d+\]))*$/;
+const NOUN_ENDING_FALSE_SENTENCE_REGEX =
+  /(?:포함|미포함|불포함|결함|책임|위임|재위임|선임|해임|겸임|전임|연임|부임|신임|모임|다짐|처음|다음)(?:\s*(?:⟪FN:\d+:\d+⟫|\[주\d+\]))*$/;
+const METADATA_LABEL_REGEX = /^(?:대상|기간|일시|장소|인원|예산|금액|근거|비고|출처|참고|소속|부서|기관)\s*[:：]/;
+
+function isSentenceEnding(line: string): boolean {
+  const trimmed = line.trim();
+  if (!SENTENCE_ENDING_REGEX.test(trimmed)) return false;
+  if (/\.(?:\s*(?:⟪FN:\d+:\d+⟫|\[주\d+\]))*$/.test(trimmed)) return true;
+  return !NOUN_ENDING_FALSE_SENTENCE_REGEX.test(trimmed);
+}
 
 function stripHeadingPrefix(line: string): string {
   const m = line.match(NUMBERED_OR_BULLETED_HEADING_REGEX);
-  if (m && m[5]) {
-    return m[5].trim();
+  if (m) {
+    const content = m[m.length - 1];
+    if (content) return content.trim();
   }
   return line.trim();
 }
 
+function isDisqualifiedAsSubtitle(line: string): boolean {
+  if (!line || line.length > 160) return true;
+  if (
+    TITLE_LINE_REGEX.test(line) ||
+    OVERVIEW_HEADER_REGEX.test(line) ||
+    LEGAL_HEADER_REGEX.test(line) ||
+    FINDING_HEADER_REGEX.test(line) ||
+    ACTION_HEADER_REGEX.test(line) ||
+    TABLE_CAPTION_REGEX.test(line) ||
+    UNIT_OR_NOTE_LINE_REGEX.test(line) ||
+    SERIAL_REGEX.test(line)
+  ) {
+    return true;
+  }
+  return isSentenceEnding(line);
+}
+
+function matchesHeaderImmediatelyAfter(
+  blocks: ContentBlock[],
+  idx: number,
+  currentMode: 'none' | 'overview' | 'legal' | 'finding' | 'ignored'
+): boolean {
+  const block = blocks[idx];
+  if (!block || block.type !== 'paragraph') return false;
+  const line = block.text.trim();
+  if (isDisqualifiedAsSubtitle(line)) return false;
+
+  const hasPrefix = NUMBERED_OR_BULLETED_HEADING_REGEX.test(line);
+  const hasStrongPrefix = STRONG_HEADING_PREFIX_REGEX.test(line);
+  const isBold = Boolean(block.isBold);
+
+  // Reject non-bold dash/bullet detail lines (e.g. "- 제한 연령: 만 60세 미만")
+  if (!isBold && !hasStrongPrefix && /^[-•‣⁃☞*※]\s*/.test(line)) {
+    return false;
+  }
+
+  for (let j = idx + 1; j < blocks.length; j++) {
+    const next = blocks[j];
+    if (next.type === 'table') return false;
+    const nextLine = next.text.trim();
+    if (!nextLine) continue;
+
+    const legalMatch = nextLine.match(LEGAL_HEADER_REGEX);
+    if (legalMatch) {
+      const nextPrefix = (legalMatch[1] || '').trim();
+      if (nextPrefix === '2.') return false;
+      if (nextPrefix === '1.' && !isBold && !hasPrefix) return false;
+      return (
+        isBold ||
+        hasPrefix ||
+        (line.length <= 120 && !line.endsWith('.') && !METADATA_LABEL_REGEX.test(line))
+      );
+    }
+
+    const findingMatch = nextLine.match(FINDING_HEADER_REGEX);
+    if (findingMatch) {
+      if (currentMode === 'legal') return false;
+      const nextPrefix = (findingMatch[1] || '').trim();
+      if (nextPrefix === '3.') return false;
+      if (nextPrefix === '2.' && currentMode === 'overview' && !isBold && !hasPrefix) return false;
+      return (
+        isBold ||
+        hasPrefix ||
+        (line.length <= 120 && !line.endsWith('.') && !METADATA_LABEL_REGEX.test(line))
+      );
+    }
+
+    return false;
+  }
+  return false;
+}
+
 /**
  * Lookahead helper: checks whether `blocks[idx]` is a sub-title heading.
- * A paragraph is a sub-title if:
- * 1) It is NOT a reserved header (제목, 업무 개요, 관계법령, 문제점, 조치할 사항, [표 N], 단위/기준/주석) and NOT a normal declarative sentence ending in 다./습니다.
- * 2) Within the next 1-2 blocks (without hitting a table or another body sentence), the upcoming header is
- *    "관계법령 및 판단기준" (specifically NOT "2. 관계법령 및 판단기준", which belongs to a normal non-subtitle case)
- *    or "가. 감사결과 확인된 문제점".
- * 3) AND either the line is bold / prefixed heading, OR it sits immediately before "가. 관계법령 및 판단기준" (handling bold font families without <hh:bold/>).
+ * Guarded against both:
+ *  - trailing bullets/captions at the end of a preceding finding, and
+ *  - inner legal bullets right before '감사결과 확인된 문제점',
+ * while still supporting an inner '업무 개요' or short 1-2 line intro between a subtitle and '관계법령 및 판단기준'.
  */
 function isSubtitleParagraph(
   blocks: ContentBlock[],
-  idx: number
-): { isSub: boolean; cleanSubtitle: string } {
+  idx: number,
+  currentMode: 'none' | 'overview' | 'legal' | 'finding' | 'ignored',
+  hasSubtitleInEmptySection: boolean
+): { isSub: boolean; cleanSubtitle: string; consumeCount?: number } {
   const block = blocks[idx];
   if (block.type !== 'paragraph') return { isSub: false, cleanSubtitle: '' };
   const line = block.text.trim();
@@ -983,54 +1183,139 @@ function isSubtitleParagraph(
     };
   }
 
+  // If this section already captured a subtitle and hasn't reached legal/finding yet
+  // (e.g. inside an inner '업무 개요' or intro), don't let inner lines overwrite it.
+  if (hasSubtitleInEmptySection) {
+    return { isSub: false, cleanSubtitle: '' };
+  }
+
+  // Check bare standalone marker (e.g. "2." or "[소제목 2]") followed by subtitle text on next line
+  if (BARE_SUBTITLE_MARKER_REGEX.test(line)) {
+    for (let j = idx + 1; j < blocks.length; j++) {
+      const next = blocks[j];
+      if (next.type !== 'paragraph') break;
+      const nextLine = next.text.trim();
+      if (!nextLine) continue;
+      if (matchesHeaderImmediatelyAfter(blocks, j, currentMode)) {
+        return {
+          isSub: true,
+          cleanSubtitle: stripHeadingPrefix(nextLine),
+          consumeCount: j - idx + 1,
+        };
+      }
+      break;
+    }
+    return { isSub: false, cleanSubtitle: '' };
+  }
+
   // Reject normal prose sentences (e.g. "...사실이 있습니다.", "...추진하였다.")
-  if (SENTENCE_ENDING_REGEX.test(line)) {
+  if (isSentenceEnding(line)) {
     return { isSub: false, cleanSubtitle: '' };
   }
 
   const hasPrefix = NUMBERED_OR_BULLETED_HEADING_REGEX.test(line);
+  const hasStrongPrefix = STRONG_HEADING_PREFIX_REGEX.test(line);
   const isBold = Boolean(block.isBold);
 
-  // Look ahead up to 2 non-empty paragraphs for "관계법령 및 판단기준" (e.g. "가. 관계법령 및 판단기준")
-  let nonEmptyChecked = 0;
-  for (let j = idx + 1; j < blocks.length && nonEmptyChecked < 2; j++) {
-    const next = blocks[j];
-    if (next.type === 'table') {
-      return { isSub: false, cleanSubtitle: '' };
-    }
-    const nextLine = next.text.trim();
-    if (!nextLine) continue;
-    nonEmptyChecked += 1;
+  // 1. Immediate match: next non-empty block is '관계법령 및 판단기준' or '감사결과 확인된 문제점'
+  if (matchesHeaderImmediatelyAfter(blocks, idx, currentMode)) {
+    return { isSub: true, cleanSubtitle: stripHeadingPrefix(line) };
+  }
 
-    const legalMatch = nextLine.match(LEGAL_HEADER_REGEX);
-    if (legalMatch) {
-      const nextPrefix = (legalMatch[1] || '').trim();
-      // If the upcoming legal header is "2. 관계법령 및 판단기준", this is a normal non-subtitle case
-      if (nextPrefix === '2.') {
+  // 2. Check for 2-line split bold/hanging heading immediately followed by header
+  if (
+    (isBold || hasStrongPrefix) &&
+    !METADATA_LABEL_REGEX.test(line) &&
+    idx + 1 < blocks.length &&
+    blocks[idx + 1].type === 'paragraph'
+  ) {
+    const nextP = blocks[idx + 1] as { type: 'paragraph'; text: string; isBold?: boolean };
+    const nextLine = nextP.text.trim();
+    const canJoinTwoParaHeading =
+      nextLine &&
+      !NUMBERED_OR_BULLETED_HEADING_REGEX.test(nextLine) &&
+      !isDisqualifiedAsSubtitle(nextLine) &&
+      (HANGING_PHRASE_END_REGEX.test(line) || (isBold && Boolean(nextP.isBold))) &&
+      line.length + nextLine.length <= 130 &&
+      matchesHeaderImmediatelyAfter(blocks, idx + 1, currentMode);
+    if (canJoinTwoParaHeading) {
+      return {
+        isSub: true,
+        cleanSubtitle: `${stripHeadingPrefix(line)} ${nextLine}`.trim(),
+        consumeCount: 2,
+      };
+    }
+  }
+
+  // 3. Strong heading followed by either:
+  //    (a) an inner '업무 개요' header + up to 6 overview blocks before '관계법령 및 판단기준', OR
+  //    (b) up to 2 short non-subtitle intro paragraphs (e.g. 1-sentence context) before '관계법령 및 판단기준'
+  // Strictly aborted if any intervening block is itself an immediate subtitle candidate.
+  if (
+    (isBold || hasStrongPrefix) &&
+    !METADATA_LABEL_REGEX.test(line) &&
+    !line.endsWith('.')
+  ) {
+    let sawOverview = false;
+    let skipped = 0;
+    for (let j = idx + 1; j < blocks.length; j++) {
+      const next = blocks[j];
+      if (next.type === 'table') {
+        if (sawOverview && skipped < 6) {
+          skipped += 1;
+          continue;
+        }
         return { isSub: false, cleanSubtitle: '' };
       }
-      const isImmediateAlphaLegal = nonEmptyChecked === 1 && /^[가-하]\.$/.test(nextPrefix);
-      if (isBold || hasPrefix || (isImmediateAlphaLegal && line.length <= 120 && !line.endsWith('.'))) {
-        return { isSub: true, cleanSubtitle: stripHeadingPrefix(line) };
-      }
-      return { isSub: false, cleanSubtitle: '' };
-    }
+      const nextLine = next.text.trim();
+      if (!nextLine) continue;
 
-    const findingMatch = nextLine.match(FINDING_HEADER_REGEX);
-    if (findingMatch) {
-      const nextPrefix = (findingMatch[1] || '').trim();
-      if (nextPrefix === '3.') {
+      if (
+        SERIAL_REGEX.test(nextLine) ||
+        TITLE_LINE_REGEX.test(nextLine) ||
+        ACTION_HEADER_REGEX.test(nextLine)
+      ) {
         return { isSub: false, cleanSubtitle: '' };
       }
-      if (isBold || hasPrefix) {
+
+      if (OVERVIEW_HEADER_REGEX.test(nextLine)) {
+        if (sawOverview) return { isSub: false, cleanSubtitle: '' };
+        sawOverview = true;
+        continue;
+      }
+
+      const legalMatch = nextLine.match(LEGAL_HEADER_REGEX);
+      if (legalMatch) {
+        const nextPrefix = (legalMatch[1] || '').trim();
+        if (nextPrefix === '2.') return { isSub: false, cleanSubtitle: '' };
         return { isSub: true, cleanSubtitle: stripHeadingPrefix(line) };
       }
-      return { isSub: false, cleanSubtitle: '' };
-    }
 
-    // If next line is a normal sentence, stop looking ahead
-    if (SENTENCE_ENDING_REGEX.test(nextLine)) {
-      return { isSub: false, cleanSubtitle: '' };
+      const findingMatch = nextLine.match(FINDING_HEADER_REGEX);
+      if (findingMatch) {
+        if (currentMode === 'legal') return { isSub: false, cleanSubtitle: '' };
+        const nextPrefix = (findingMatch[1] || '').trim();
+        if (nextPrefix === '3.') return { isSub: false, cleanSubtitle: '' };
+        return { isSub: true, cleanSubtitle: stripHeadingPrefix(line) };
+      }
+
+      // Guard: if we are NOT inside an inner '업무 개요' and this intervening line is itself
+      // a valid immediate subtitle (e.g. idx was a bullet at the end of Finding 1 and j is
+      // the real Subtitle 2), NEVER steal its legal/finding header!
+      if (!sawOverview && matchesHeaderImmediatelyAfter(blocks, j, currentMode)) {
+        return { isSub: false, cleanSubtitle: '' };
+      }
+
+      // Also abort if we hit another strong heading before any legal/finding header
+      if (!sawOverview && (Boolean(next.isBold) || STRONG_HEADING_PREFIX_REGEX.test(nextLine))) {
+        return { isSub: false, cleanSubtitle: '' };
+      }
+
+      skipped += 1;
+      const maxSkip = sawOverview ? 6 : 2;
+      if (skipped > maxSkip) {
+        return { isSub: false, cleanSubtitle: '' };
+      }
     }
   }
 
@@ -1063,7 +1348,6 @@ function parseSingleCaseBlock(
 
   const pushCurrentIfNotEmpty = () => {
     if (
-      currentSection.subtitle ||
       currentSection.legalBlocks.length > 0 ||
       currentSection.findingBlocks.length > 0
     ) {
@@ -1086,11 +1370,11 @@ function parseSingleCaseBlock(
     const line = block.text.trim();
     if (!line) continue;
 
-    // 1. Title: strictly text next to '제 (띄어쓰기) 목'
+    // 1. Title: strictly text next to '제 목' / '제목:'
     if (!seenTitle) {
       const titleMatch = line.match(TITLE_LINE_REGEX);
       if (titleMatch) {
-        extractedTitle = titleMatch[1].trim();
+        extractedTitle = (titleMatch[1] || titleMatch[2] || '').trim();
         seenTitle = true;
         continue;
       }
@@ -1109,21 +1393,22 @@ function parseSingleCaseBlock(
     }
 
     // 3. Check for Sub-title BEFORE checking legal/finding/action
-    const subCheck = isSubtitleParagraph(blocks, i);
+    const hasSubtitleInEmptySection =
+      Boolean(currentSection.subtitle) &&
+      currentSection.legalBlocks.length === 0 &&
+      currentSection.findingBlocks.length === 0;
+    const subCheck = isSubtitleParagraph(blocks, i, mode, hasSubtitleInEmptySection);
     if (subCheck.isSub) {
-      if (
-        currentSection.subtitle ||
-        currentSection.legalBlocks.length > 0 ||
-        currentSection.findingBlocks.length > 0
-      ) {
-        pushCurrentIfNotEmpty();
-      }
+      pushCurrentIfNotEmpty();
       currentSection = {
         subtitle: subCheck.cleanSubtitle,
         legalBlocks: [],
         findingBlocks: [],
       };
       mode = 'none';
+      if (subCheck.consumeCount && subCheck.consumeCount > 1) {
+        i += subCheck.consumeCount - 1;
+      }
       continue;
     }
 

@@ -30,6 +30,7 @@ export const SearchPortal: React.FC<SearchPortalProps> = ({
   isAdmin,
   onNavigateAdmin,
 }) => {
+  const [inputText, setInputText] = useState('');
   const [queryText, setQueryText] = useState('');
   const [selectedCategory, setSelectedCategory] = useState<string>('전체');
   const [selectedYear, setSelectedYear] = useState<string>('전체');
@@ -66,7 +67,11 @@ export const SearchPortal: React.FC<SearchPortalProps> = ({
     return map;
   }, [cases]);
 
+  const hasActiveFilters =
+    queryText.trim() !== '' || selectedCategory !== '전체' || selectedYear !== '전체';
+
   const filteredCases = useMemo(() => {
+    if (!hasActiveFilters) return [];
     const lowerTerms = searchTerms.map((t) => t.toLowerCase());
 
     const scored = cases
@@ -125,12 +130,15 @@ export const SearchPortal: React.FC<SearchPortalProps> = ({
     });
 
     return scored.map((s) => s.item);
-  }, [cases, searchTerms, selectedCategory, selectedYear, sortBy]);
+  }, [cases, hasActiveFilters, searchTerms, selectedCategory, selectedYear, sortBy]);
 
-  const hasActiveFilters =
-    queryText.trim() !== '' || selectedCategory !== '전체' || selectedYear !== '전체';
+  const handleSearchSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    setQueryText(inputText.trim());
+  };
 
   const handleResetFilters = () => {
+    setInputText('');
     setQueryText('');
     setSelectedCategory('전체');
     setSelectedYear('전체');
@@ -222,38 +230,54 @@ export const SearchPortal: React.FC<SearchPortalProps> = ({
             <span>
               전체 공개 사례 <strong className="text-slate-900 font-semibold">{cases.length}건</strong>
             </span>
-            <span aria-hidden="true">·</span>
-            <span>
-              검색 결과 <strong className="text-blue-900 font-semibold">{filteredCases.length}건</strong>
-            </span>
+            {hasActiveFilters && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span>
+                  검색 결과 <strong className="text-blue-900 font-semibold">{filteredCases.length}건</strong>
+                </span>
+              </>
+            )}
           </div>
         </div>
 
-        {/* Dominant Search Input */}
-        <div className="relative">
-          <Search
-            className="w-5 h-5 text-slate-400 absolute left-4 top-1/2 -translate-y-1/2 pointer-events-none"
-            aria-hidden="true"
-          />
-          <input
-            type="text"
-            value={queryText}
-            onChange={(e) => setQueryText(e.target.value)}
-            placeholder="검색할 키워드를 입력하세요 (예: 채용 면접위원, 수의계약 분할발주, 사회복지 환수)"
-            aria-label="감사사례 키워드 검색"
-            className="w-full pl-12 pr-12 py-3.5 text-base bg-slate-50 border border-slate-300 rounded-lg text-slate-900 placeholder:text-slate-400 focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-900/20 focus:border-blue-900 transition-colors"
-          />
-          {queryText && (
-            <button
-              type="button"
-              onClick={() => setQueryText('')}
-              aria-label="검색어 지우기"
-              className="absolute right-3 top-1/2 -translate-y-1/2 p-1.5 text-slate-400 hover:text-slate-700 rounded-md hover:bg-slate-200/60 transition-colors"
-            >
-              <X className="w-4 h-4" />
-            </button>
-          )}
-        </div>
+        {/* Dominant Search Input & Submit Button */}
+        <form onSubmit={handleSearchSubmit} className="flex flex-col sm:flex-row items-stretch gap-2.5">
+          <div className="relative flex-1">
+            <Search
+              className="w-5 h-5 text-slate-400 absolute left-4 top-1/2 -translate-y-1/2 pointer-events-none"
+              aria-hidden="true"
+            />
+            <input
+              type="text"
+              value={inputText}
+              onChange={(e) => setInputText(e.target.value)}
+              placeholder="검색할 키워드를 입력하세요 (예: 채용 면접위원, 수의계약 분할발주, 사회복지 환수)"
+              aria-label="감사사례 키워드 검색"
+              className="w-full pl-12 pr-11 py-3.5 text-base bg-slate-50 border border-slate-300 rounded-lg text-slate-900 placeholder:text-slate-400 focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-900/20 focus:border-blue-900 transition-colors"
+            />
+            {inputText && (
+              <button
+                type="button"
+                onClick={() => {
+                  setInputText('');
+                  setQueryText('');
+                }}
+                aria-label="검색어 지우기"
+                className="absolute right-3 top-1/2 -translate-y-1/2 p-1.5 text-slate-400 hover:text-slate-700 rounded-md hover:bg-slate-200/60 transition-colors"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            )}
+          </div>
+          <button
+            type="submit"
+            className="inline-flex items-center justify-center gap-2 px-6 py-3.5 text-sm font-semibold text-white bg-blue-900 hover:bg-blue-800 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Search className="w-4 h-4" aria-hidden="true" />
+            <span>검색</span>
+          </button>
+        </form>
       </section>
 
       {/* Category & Toolbar Controls */}
@@ -323,7 +347,7 @@ export const SearchPortal: React.FC<SearchPortalProps> = ({
             )}
           </div>
 
-          {filteredCases.length > 0 && (
+          {hasActiveFilters && filteredCases.length > 0 && (
             <div className="flex items-center gap-2">
               <button
                 type="button"
@@ -386,6 +410,18 @@ export const SearchPortal: React.FC<SearchPortalProps> = ({
               <span>표준양식 샘플 HWPX 내려받기</span>
             </button>
           </div>
+        </div>
+      ) : !hasActiveFilters ? (
+        <div className="bg-white border border-slate-200 rounded-xl p-12 text-center max-w-2xl mx-auto">
+          <div className="w-12 h-12 rounded-xl bg-blue-50 text-blue-900 flex items-center justify-center mx-auto mb-4">
+            <Search className="w-6 h-6" />
+          </div>
+          <h2 className="text-lg font-semibold text-slate-900">
+            검색어를 입력해 감사사례를 조회하세요
+          </h2>
+          <p className="text-sm text-slate-600 mt-2 leading-relaxed">
+            상단 검색창에 키워드를 입력한 뒤 <strong>검색</strong> 버튼 또는 <strong>Enter</strong> 키를 누르거나, 분류·감사연도를 선택하면 해당하는 감사사례가 표시됩니다.
+          </p>
         </div>
       ) : filteredCases.length === 0 ? (
         <div className="bg-white border border-slate-200 rounded-xl p-12 text-center">
@@ -639,7 +675,10 @@ export const SearchPortal: React.FC<SearchPortalProps> = ({
                           <button
                             key={kw}
                             type="button"
-                            onClick={() => setQueryText(kw)}
+                            onClick={() => {
+                              setInputText(kw);
+                              setQueryText(kw);
+                            }}
                             className="px-2.5 py-0.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-blue-50 hover:text-blue-900 border border-slate-200 rounded transition-colors"
                           >
                             #{kw}
