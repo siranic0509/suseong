@@ -252,7 +252,7 @@ export const SearchPortal: React.FC<SearchPortalProps> = ({
               type="text"
               value={inputText}
               onChange={(e) => setInputText(e.target.value)}
-              placeholder="검색할 키워드를 입력하세요 (예: 채용 면접위원, 수의계약 분할발주, 사회복지 환수)"
+              placeholder="검색할 키워드를 입력하세요 (예: 수의계약, 기간제근로자, 면접, 출장여비 등)"
               aria-label="감사사례 키워드 검색"
               className="w-full pl-12 pr-11 py-3.5 text-base bg-slate-50 border border-slate-300 rounded-lg text-slate-900 placeholder:text-slate-400 focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-900/20 focus:border-blue-900 transition-colors"
             />
