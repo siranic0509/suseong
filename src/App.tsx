@@ -1,13 +1,23 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, type User } from 'firebase/auth';
 import { auth, signInWithGoogle, signOutUser } from './lib/firebase';
 import {
+  addUserFavorite,
   checkIsAdmin,
+  clearUserFavorites,
+  mergeUserFavorites,
+  removeUserFavorite,
   subscribeAdminsList,
   subscribeAllAuditCasesAdmin,
   subscribeAuditFilesAdmin,
   subscribePublishedAuditCases,
+  subscribeUserFavorites,
 } from './lib/auditService';
+import {
+  FAVORITES_STORAGE_KEY,
+  getSavedFavoriteIds,
+  saveFavoriteIds,
+} from './lib/favoritesStorage';
 import type {
   AdminUserRecord,
   AuditCaseRecord,
@@ -18,11 +28,17 @@ import { SearchPortal } from './components/SearchPortal';
 import { AdminConsole } from './components/AdminConsole';
 import { GuideModal } from './components/GuideModal';
 
-type AppView = 'search' | 'admin';
+type AppView = 'search' | 'favorites' | 'admin';
 
 function MainApp() {
   const [activeView, setActiveView] = useState<AppView>('search');
   const [guideOpen, setGuideOpen] = useState(false);
+  const [localFavoriteIds, setLocalFavoriteIds] = useState<string[]>(() => getSavedFavoriteIds());
+  const [cloudFavoriteIds, setCloudFavoriteIds] = useState<string[]>([]);
+  const [cloudFavoritesReady, setCloudFavoritesReady] = useState(false);
+  const [favoritesSyncing, setFavoritesSyncing] = useState(false);
+  const mergedUidRef = useRef<string | null>(null);
+  const pendingFavoriteOpsRef = useRef<Set<string>>(new Set());
 
   // Auth & Role State
   const [user, setUser] = useState<User | null>(null);
@@ -44,10 +60,18 @@ function MainApp() {
     throw dataError;
   }
 
+  const canSyncFavorites = Boolean(user && user.emailVerified);
+
   // Subscribe to Auth State
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, async (nextUser) => {
       setUser(nextUser);
+      if (!nextUser) {
+        mergedUidRef.current = null;
+        setCloudFavoriteIds([]);
+        setCloudFavoritesReady(false);
+        setLocalFavoriteIds(getSavedFavoriteIds());
+      }
       const role = await checkIsAdmin(nextUser);
       setIsAdmin(role.isAdmin);
       setIsBootstrapAdmin(role.isBootstrapAdmin);
@@ -71,6 +95,157 @@ function MainApp() {
     );
     return () => unsub();
   }, []);
+
+  // Keep per-browser favorites synchronized across tabs when signed out
+  useEffect(() => {
+    const handleStorage = (e: StorageEvent) => {
+      if (e.key === FAVORITES_STORAGE_KEY && !canSyncFavorites) {
+        setLocalFavoriteIds(getSavedFavoriteIds());
+      }
+    };
+    window.addEventListener('storage', handleStorage);
+    return () => window.removeEventListener('storage', handleStorage);
+  }, [canSyncFavorites]);
+
+  // Subscribe to Firestore User Favorites when signed in
+  useEffect(() => {
+    if (!user || !user.emailVerified) {
+      setCloudFavoriteIds([]);
+      setCloudFavoritesReady(false);
+      return;
+    }
+
+    setCloudFavoritesReady(false);
+    const unsub = subscribeUserFavorites(
+      user.uid,
+      (caseIds) => {
+        setCloudFavoriteIds(caseIds);
+        setCloudFavoritesReady(true);
+      },
+      (err) => {
+        setCloudFavoritesReady(true);
+        setDataError(err);
+      }
+    );
+    return () => unsub();
+  }, [user]);
+
+  // One-time seamless merge of browser-local favorites into Firestore on Google login
+  useEffect(() => {
+    if (!user || !user.emailVerified || !cloudFavoritesReady || casesLoading) {
+      return;
+    }
+    if (mergedUidRef.current === user.uid) {
+      return;
+    }
+
+    mergedUidRef.current = user.uid;
+    const savedLocal = getSavedFavoriteIds();
+    if (savedLocal.length === 0) {
+      return;
+    }
+
+    const publishedSet = new Set(publishedCases.map((c) => c.id));
+    const cloudSet = new Set(cloudFavoriteIds);
+    const toUpload = savedLocal.filter((id) => publishedSet.has(id) && !cloudSet.has(id));
+
+    let cancelled = false;
+    const runMerge = async () => {
+      setFavoritesSyncing(true);
+      try {
+        if (toUpload.length > 0) {
+          await mergeUserFavorites(user.uid, toUpload);
+        }
+        if (!cancelled) {
+          saveFavoriteIds([]);
+          setLocalFavoriteIds([]);
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setAuthError(
+            err instanceof Error
+              ? '브라우저 즐겨찾기를 계정에 동기화하는 중 오류가 발생했습니다.'
+              : '즐겨찾기 동기화 중 오류가 발생했습니다.'
+          );
+        }
+      } finally {
+        if (!cancelled) {
+          setFavoritesSyncing(false);
+        }
+      }
+    };
+
+    void runMerge();
+    return () => {
+      cancelled = true;
+    };
+  }, [user, cloudFavoritesReady, casesLoading, publishedCases, cloudFavoriteIds]);
+
+  const favoriteIds = useMemo(() => {
+    if (!canSyncFavorites) return localFavoriteIds;
+    if (!cloudFavoritesReady) return localFavoriteIds;
+    if (mergedUidRef.current !== user?.uid && localFavoriteIds.length > 0) {
+      const merged = new Set(cloudFavoriteIds);
+      for (const id of localFavoriteIds) merged.add(id);
+      return Array.from(merged);
+    }
+    return cloudFavoriteIds;
+  }, [canSyncFavorites, cloudFavoriteIds, cloudFavoritesReady, localFavoriteIds, user]);
+
+  const validFavoriteCount = useMemo(() => {
+    if (casesLoading) return favoriteIds.length;
+    const publishedSet = new Set(publishedCases.map((c) => c.id));
+    return favoriteIds.filter((id) => publishedSet.has(id)).length;
+  }, [casesLoading, favoriteIds, publishedCases]);
+
+  const handleToggleFavorite = async (caseId: string) => {
+    if (!canSyncFavorites || !user) {
+      setLocalFavoriteIds((prev) => {
+        const exists = prev.includes(caseId);
+        const next = exists ? prev.filter((id) => id !== caseId) : [...prev, caseId];
+        saveFavoriteIds(next);
+        return next;
+      });
+      return;
+    }
+
+    if (pendingFavoriteOpsRef.current.has(caseId)) {
+      return;
+    }
+
+    pendingFavoriteOpsRef.current.add(caseId);
+    const existsInCloud = cloudFavoriteIds.includes(caseId);
+    try {
+      if (existsInCloud) {
+        await removeUserFavorite(user.uid, caseId);
+      } else {
+        await addUserFavorite(user.uid, caseId);
+      }
+    } catch {
+      setAuthError('즐겨찾기 저장 상태를 동기화하지 못했습니다. 잠시 후 다시 시도해 주세요.');
+    } finally {
+      pendingFavoriteOpsRef.current.delete(caseId);
+    }
+  };
+
+  const handleClearFavorites = async () => {
+    if (!canSyncFavorites || !user) {
+      setLocalFavoriteIds([]);
+      saveFavoriteIds([]);
+      return;
+    }
+
+    setFavoritesSyncing(true);
+    try {
+      await clearUserFavorites(user.uid, cloudFavoriteIds);
+      saveFavoriteIds([]);
+      setLocalFavoriteIds([]);
+    } catch {
+      setAuthError('즐겨찾기를 전체 해제하는 중 오류가 발생했습니다.');
+    } finally {
+      setFavoritesSyncing(false);
+    }
+  };
 
   // Subscribe to Admin Collections when authorized
   useEffect(() => {
@@ -156,6 +331,17 @@ function MainApp() {
             </button>
             <button
               type="button"
+              onClick={() => setActiveView('favorites')}
+              className={`py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 tabular-nums ${
+                activeView === 'favorites'
+                  ? 'border-blue-900 text-slate-900 font-semibold'
+                  : 'border-transparent text-slate-600 hover:text-slate-900 hover:border-slate-300'
+              }`}
+            >
+              {validFavoriteCount > 0 ? `즐겨찾기 (${validFavoriteCount})` : '즐겨찾기'}
+            </button>
+            <button
+              type="button"
               onClick={() => setActiveView('admin')}
               className={`py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 ${
                 activeView === 'admin'
@@ -188,7 +374,7 @@ function MainApp() {
             >
               {user
                 ? `${user.email?.split('@')[0] || '계정'} 로그아웃`
-                : '관리자 로그인'}
+                : 'Google 로그인'}
             </button>
           </div>
         </div>
@@ -211,14 +397,7 @@ function MainApp() {
 
       {/* Main Viewport */}
       <main className="flex-1">
-        {activeView === 'search' ? (
-          <SearchPortal
-            cases={publishedCases}
-            isLoading={casesLoading}
-            isAdmin={isAdmin}
-            onNavigateAdmin={() => setActiveView('admin')}
-          />
-        ) : (
+        {activeView === 'admin' ? (
           <AdminConsole
             user={user}
             isAdmin={isAdmin}
@@ -227,6 +406,27 @@ function MainApp() {
             files={adminFiles}
             cases={adminCases}
             admins={adminsList}
+            onNavigateSearch={() => setActiveView('search')}
+          />
+        ) : (
+          <SearchPortal
+            cases={publishedCases}
+            isLoading={casesLoading}
+            isAdmin={isAdmin}
+            userEmail={user?.email || null}
+            isFavoritesCloudSynced={canSyncFavorites}
+            isFavoritesSyncing={favoritesSyncing || (canSyncFavorites && !cloudFavoritesReady)}
+            authBusy={authBusy}
+            onSignInForFavorites={() => {
+              if (!user) {
+                void handleHeaderAuthClick();
+              }
+            }}
+            viewMode={activeView}
+            favoriteIds={favoriteIds}
+            onToggleFavorite={(id) => void handleToggleFavorite(id)}
+            onClearFavorites={() => void handleClearFavorites()}
+            onNavigateAdmin={() => setActiveView('admin')}
             onNavigateSearch={() => setActiveView('search')}
           />
         )}

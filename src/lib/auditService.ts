@@ -565,3 +565,113 @@ export async function removeDelegatedAdmin(targetUid: string): Promise<void> {
     handleFirestoreError(error, OperationType.DELETE, path);
   }
 }
+
+export function getUserFavoriteDocId(uid: string, caseId: string): string {
+  return `${uid}_${caseId}`;
+}
+
+export function subscribeUserFavorites(
+  uid: string,
+  onData: (caseIds: string[]) => void,
+  onError: (error: Error) => void
+): Unsubscribe {
+  const path = 'userFavorites';
+  const q = query(collection(db, path), where('userId', '==', uid));
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const entries = snapshot.docs
+        .map((d) => {
+          const raw = d.data() as {
+            caseId?: unknown;
+            createdAt?: { toMillis?: () => number } | null;
+          };
+          return {
+            caseId: typeof raw.caseId === 'string' ? raw.caseId : '',
+            createdAtMs: raw.createdAt?.toMillis?.() || 0,
+          };
+        })
+        .filter((e) => e.caseId.length > 0);
+
+      entries.sort((a, b) => a.createdAtMs - b.createdAtMs);
+      onData(entries.map((e) => e.caseId));
+    },
+    (error) => {
+      try {
+        handleFirestoreError(error, OperationType.LIST, path);
+      } catch (wrapped) {
+        onError(wrapped as Error);
+      }
+    }
+  );
+}
+
+export async function addUserFavorite(uid: string, caseId: string): Promise<void> {
+  const docId = getUserFavoriteDocId(uid, caseId);
+  const path = `userFavorites/${docId}`;
+  try {
+    await setDoc(doc(db, 'userFavorites', docId), {
+      userId: uid,
+      caseId,
+      createdAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function removeUserFavorite(uid: string, caseId: string): Promise<void> {
+  const docId = getUserFavoriteDocId(uid, caseId);
+  const path = `userFavorites/${docId}`;
+  try {
+    await deleteDoc(doc(db, 'userFavorites', docId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function mergeUserFavorites(uid: string, caseIds: string[]): Promise<void> {
+  const validIds = Array.from(new Set(caseIds)).filter((id) =>
+    /^[a-zA-Z0-9_-]{1,128}$/.test(id) && `${uid}_${id}`.length <= 128
+  );
+  if (validIds.length === 0) return;
+
+  const chunkSize = 400;
+  for (let i = 0; i < validIds.length; i += chunkSize) {
+    const chunk = validIds.slice(i, i + chunkSize);
+    const batch = writeBatch(db);
+    for (const caseId of chunk) {
+      const docId = getUserFavoriteDocId(uid, caseId);
+      batch.set(doc(db, 'userFavorites', docId), {
+        userId: uid,
+        caseId,
+        createdAt: serverTimestamp(),
+      });
+    }
+    try {
+      await batch.commit();
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, 'userFavorites');
+    }
+  }
+}
+
+export async function clearUserFavorites(uid: string, caseIds: string[]): Promise<void> {
+  const uniqueIds = Array.from(new Set(caseIds)).filter((id) => id.length > 0);
+  if (uniqueIds.length === 0) return;
+
+  const chunkSize = 400;
+  for (let i = 0; i < uniqueIds.length; i += chunkSize) {
+    const chunk = uniqueIds.slice(i, i + chunkSize);
+    const batch = writeBatch(db);
+    for (const caseId of chunk) {
+      const docId = getUserFavoriteDocId(uid, caseId);
+      batch.delete(doc(db, 'userFavorites', docId));
+    }
+    try {
+      await batch.commit();
+    } catch (error) {
+      handleFirestoreError(error, OperationType.DELETE, 'userFavorites');
+    }
+  }
+}

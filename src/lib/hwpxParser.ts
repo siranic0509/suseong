@@ -496,51 +496,51 @@ function extractNoteElement(noteNode: Element, ctx: WalkContext): string {
   return `⟪FN:${uid}:${resolvedNum}⟫`;
 }
 
-function extractTextFromRun(runNode: Element, ctx: WalkContext): string {
-  let buf = '';
-  for (const child of Array.from(runNode.childNodes)) {
-    if (child.nodeType !== Node.ELEMENT_NODE) continue;
-    const el = child as Element;
-    const name = el.localName;
-    if (name === 't') {
-      buf += extractTextFromTNode(el);
-    } else if (name === 'lineBreak') {
-      buf += '\n';
-    } else if (name === 'tab' || name === 'nbSpace' || name === 'fwSpace') {
-      buf += ' ';
-    } else if (name === 'footNote' || name === 'endNote') {
-      buf += extractNoteElement(el, ctx);
-    } else if (name === 'ctrl') {
-      for (const ctrlChild of Array.from(el.childNodes)) {
-        if (ctrlChild.nodeType !== Node.ELEMENT_NODE) continue;
-        const cEl = ctrlChild as Element;
-        if (cEl.localName === 'footNote' || cEl.localName === 'endNote') {
-          buf += extractNoteElement(cEl, ctx);
-        }
-      }
-    } else if (name !== 'tbl' && name !== 'secPr') {
-      const hasComplexSub = Array.from(el.getElementsByTagName('*')).some(
-        (sub) =>
-          sub.localName === 'tbl' ||
-          sub.localName === 'subList' ||
-          sub.localName === 'footNote' ||
-          sub.localName === 'endNote'
-      );
-      if (!hasComplexSub && el.textContent) {
-        buf += el.textContent;
-      }
+function pushNormalizedParagraphText(
+  text: string,
+  isBold: boolean,
+  align: TextAlign,
+  blocks: ContentBlock[]
+): void {
+  const normalized = text
+    .split('\n')
+    .map((l) => l.replace(/[ \t]+/g, ' ').trim())
+    .join('\n')
+    .trim();
+  if (!normalized) return;
+
+  const rawLines = normalized.split('\n').map((s) => s.trim()).filter(Boolean);
+  const containsStructuredBoundary = rawLines.some(
+    (l) =>
+      SERIAL_REGEX.test(l) ||
+      TITLE_LINE_REGEX.test(l) ||
+      OVERVIEW_HEADER_REGEX.test(l) ||
+      LEGAL_HEADER_REGEX.test(l) ||
+      FINDING_HEADER_REGEX.test(l) ||
+      ACTION_HEADER_REGEX.test(l) ||
+      TABLE_CAPTION_REGEX.test(l) ||
+      UNIT_OR_NOTE_LINE_REGEX.test(l)
+  );
+  if (
+    isBold &&
+    rawLines.length > 1 &&
+    !containsStructuredBoundary &&
+    normalized.length <= 160 &&
+    !isSentenceEnding(normalized)
+  ) {
+    blocks.push({ type: 'paragraph', text: rawLines.join(' '), isBold, align });
+  } else {
+    for (const subLine of rawLines) {
+      blocks.push({ type: 'paragraph', text: subLine, isBold, align });
     }
   }
-  return buf;
 }
 
-function extractParagraphDirectInfo(
+function walkParagraphInOrder(
   pNode: Element,
+  blocks: ContentBlock[],
   ctx: WalkContext
-): { text: string; isBold: boolean; align: TextAlign } {
-  let line = '';
-  let boldChars = 0;
-  let totalVisibleChars = 0;
+): void {
   const pStyleId = pNode.getAttribute('styleIDRef') || '';
   const pStyleIsBold = Boolean(pStyleId && ctx.boldStyleIds.has(pStyleId));
 
@@ -551,41 +551,119 @@ function extractParagraphDirectInfo(
     ctx.paraAlignById.get(styleParaPrId) ||
     'l';
 
+  let buf = '';
+  let boldChars = 0;
+  let totalVisibleChars = 0;
+
+  const appendTextSegment = (seg: string, segmentBold: boolean) => {
+    if (!seg) return;
+    buf += seg;
+    const visibleLen = seg
+      .replace(/⟪FN:\d+:\d+⟫|\[주\d+\]/g, '')
+      .replace(/\s+/g, '').length;
+    if (visibleLen > 0) {
+      totalVisibleChars += visibleLen;
+      if (segmentBold) {
+        boldChars += visibleLen;
+      }
+    }
+  };
+
+  const flushBuffer = () => {
+    if (!buf) return;
+    const isBold = totalVisibleChars > 0 && boldChars >= totalVisibleChars * 0.75;
+    pushNormalizedParagraphText(buf, isBold, align, blocks);
+    buf = '';
+    boldChars = 0;
+    totalVisibleChars = 0;
+  };
+
+  const walkNestedContainersInElement = (containerEl: Element) => {
+    const nestedContainers = Array.from(containerEl.getElementsByTagName('*')).filter(
+      (sub) => sub.localName === 'tbl' || sub.localName === 'subList'
+    );
+    for (const sub of nestedContainers) {
+      let parent = sub.parentElement;
+      let insideHandledContainer = false;
+      while (parent && parent !== containerEl) {
+        if (
+          parent.localName === 'tbl' ||
+          parent.localName === 'subList' ||
+          parent.localName === 'footNote' ||
+          parent.localName === 'endNote' ||
+          parent.localName === 'header' ||
+          parent.localName === 'footer'
+        ) {
+          insideHandledContainer = true;
+          break;
+        }
+        parent = parent.parentElement;
+      }
+      if (!insideHandledContainer) {
+        if (sub.localName === 'tbl') {
+          blocks.push(...extractTableNode(sub, ctx));
+        } else if (sub.localName === 'subList') {
+          walkContainer(sub, blocks, ctx);
+        }
+      }
+    }
+  };
+
   for (const child of Array.from(pNode.childNodes)) {
     if (child.nodeType !== Node.ELEMENT_NODE) continue;
     const el = child as Element;
     if (el.localName === 'run') {
-      const runText = extractTextFromRun(el, ctx);
-      line += runText;
-      const visibleLen = runText
-        .replace(/⟪FN:\d+:\d+⟫|\[주\d+\]/g, '')
-        .replace(/\s+/g, '').length;
-      if (visibleLen > 0) {
-        totalVisibleChars += visibleLen;
-        const charPrId = el.getAttribute('charPrIDRef') || '';
-        if (ctx.boldCharPrIds.has(charPrId) || (!charPrId && pStyleIsBold)) {
-          boldChars += visibleLen;
+      const charPrId = el.getAttribute('charPrIDRef') || '';
+      const runIsBold = ctx.boldCharPrIds.has(charPrId) || (!charPrId && pStyleIsBold);
+      for (const rChild of Array.from(el.childNodes)) {
+        if (rChild.nodeType !== Node.ELEMENT_NODE) continue;
+        const rEl = rChild as Element;
+        const name = rEl.localName;
+        if (name === 't') {
+          appendTextSegment(extractTextFromTNode(rEl), runIsBold);
+        } else if (name === 'lineBreak') {
+          buf += '\n';
+        } else if (name === 'tab' || name === 'nbSpace' || name === 'fwSpace') {
+          buf += ' ';
+        } else if (name === 'footNote' || name === 'endNote') {
+          buf += extractNoteElement(rEl, ctx);
+        } else if (name === 'tbl') {
+          flushBuffer();
+          blocks.push(...extractTableNode(rEl, ctx));
+        } else if (name === 'ctrl') {
+          for (const ctrlChild of Array.from(rEl.childNodes)) {
+            if (ctrlChild.nodeType !== Node.ELEMENT_NODE) continue;
+            const cEl = ctrlChild as Element;
+            if (cEl.localName === 'footNote' || cEl.localName === 'endNote') {
+              buf += extractNoteElement(cEl, ctx);
+            }
+          }
+        } else if (name !== 'secPr') {
+          const hasContainerSub = Array.from(rEl.getElementsByTagName('*')).some(
+            (sub) => sub.localName === 'tbl' || sub.localName === 'subList'
+          );
+          if (hasContainerSub) {
+            flushBuffer();
+            walkNestedContainersInElement(rEl);
+          } else {
+            const hasNoteSub = Array.from(rEl.getElementsByTagName('*')).some(
+              (sub) => sub.localName === 'footNote' || sub.localName === 'endNote'
+            );
+            if (!hasNoteSub && rEl.textContent) {
+              appendTextSegment(rEl.textContent, runIsBold);
+            }
+          }
         }
       }
     } else if (el.localName === 't') {
-      const tText = extractTextFromTNode(el);
-      line += tText;
-      const visibleLen = tText.replace(/\s+/g, '').length;
-      totalVisibleChars += visibleLen;
-      if (pStyleIsBold) {
-        boldChars += visibleLen;
-      }
+      appendTextSegment(extractTextFromTNode(el), pStyleIsBold);
+    } else if (el.localName === 'tbl') {
+      flushBuffer();
+      blocks.push(...extractTableNode(el, ctx));
     }
   }
 
-  const normalized = line
-    .split('\n')
-    .map((l) => l.replace(/[ \t]+/g, ' ').trim())
-    .join('\n')
-    .trim();
-
-  const isBold = totalVisibleChars > 0 && boldChars >= totalVisibleChars * 0.75;
-  return { text: normalized, isBold, align };
+  flushBuffer();
 }
 
 function cellBlocksToCellString(blocks: ContentBlock[]): { text: string; align: TextAlign } {
@@ -631,7 +709,8 @@ interface ParsedRawCell {
 
 function extractTableNode(tblNode: Element, ctx: WalkContext): ContentBlock[] {
   const formFlattenedBlocks: ContentBlock[] = [];
-  const captionBlocks: ContentBlock[] = [];
+  const topCaptionBlocks: ContentBlock[] = [];
+  const bottomCaptionBlocks: ContentBlock[] = [];
 
   const captionNode = Array.from(tblNode.childNodes).find(
     (c) => c.nodeType === Node.ELEMENT_NODE && (c as Element).localName === 'caption'
@@ -640,7 +719,18 @@ function extractTableNode(tblNode: Element, ctx: WalkContext): ContentBlock[] {
     const capSubList = Array.from(captionNode.childNodes).find(
       (c) => c.nodeType === Node.ELEMENT_NODE && (c as Element).localName === 'subList'
     ) as Element | undefined;
-    walkContainer(capSubList || captionNode, captionBlocks, ctx);
+    const parsedCaptionBlocks: ContentBlock[] = [];
+    walkContainer(capSubList || captionNode, parsedCaptionBlocks, ctx);
+    const captionSide = (captionNode.getAttribute('side') || '').trim().toUpperCase();
+    const firstCaptionText =
+      parsedCaptionBlocks.find((b) => b.type === 'paragraph')?.text.trim() || '';
+    const isBottomNoteWithoutSide =
+      !captionSide && /^(?:※|주\s*\d*\s*[:：)]|출처\s*[:：]|비고\s*[:：])/.test(firstCaptionText);
+    if (captionSide === 'BOTTOM' || isBottomNoteWithoutSide) {
+      bottomCaptionBlocks.push(...parsedCaptionBlocks);
+    } else {
+      topCaptionBlocks.push(...parsedCaptionBlocks);
+    }
   }
 
   const tblColCntAttr = Number(tblNode.getAttribute('colCnt') || 0);
@@ -709,7 +799,7 @@ function extractTableNode(tblNode: Element, ctx: WalkContext): ContentBlock[] {
   }
 
   if (rawRows.length === 0) {
-    return captionBlocks;
+    return [...topCaptionBlocks, ...bottomCaptionBlocks];
   }
 
   // Handle 1x1 single-cell box (often used for boxed/shaded bold sub-titles or titles in Hangul)
@@ -726,7 +816,7 @@ function extractTableNode(tblNode: Element, ctx: WalkContext): ContentBlock[] {
       align?: TextAlign;
     }>;
     if (cellParas.length === 1 && cellParas[0].text.length <= 200) {
-      return [...captionBlocks, cellParas[0]];
+      return [...topCaptionBlocks, cellParas[0], ...bottomCaptionBlocks];
     }
     const joinedText = cellParas.map((p) => p.text.trim()).filter(Boolean).join(' ');
     if (
@@ -736,13 +826,14 @@ function extractTableNode(tblNode: Element, ctx: WalkContext): ContentBlock[] {
       !cellParas.some((p) => isSentenceEnding(p.text))
     ) {
       return [
-        ...captionBlocks,
+        ...topCaptionBlocks,
         {
           type: 'paragraph',
           text: joinedText,
           isBold: cellParas.every((p) => Boolean(p.isBold)),
           align: cellParas[0].align,
         },
+        ...bottomCaptionBlocks,
       ];
     }
   }
@@ -753,9 +844,10 @@ function extractTableNode(tblNode: Element, ctx: WalkContext): ContentBlock[] {
     const col1Text = rawRows[0][1].text.replace(/\s+/g, ' ').trim();
     if (ACTION_HEADER_REGEX.test(col0Text)) {
       return [
-        ...captionBlocks,
+        ...topCaptionBlocks,
         { type: 'paragraph', text: col0Text, isBold: true },
         ...(rawRows[0][1]?.blocks || []),
+        ...bottomCaptionBlocks,
       ];
     }
     if (
@@ -770,18 +862,19 @@ function extractTableNode(tblNode: Element, ctx: WalkContext): ContentBlock[] {
       (/^(?:\d+\.?|\(\d+\)|\d+\)|[가-힣]\.|\([가-힣]\)|[가-힣]\)|[□■▶◆○◦▪▫●◇◈▷▸•‣⁃☞①-⑳]|소제목\s*\d*\s*[:：]?)$/.test(col0Text))
     ) {
       return [
-        ...captionBlocks,
+        ...topCaptionBlocks,
         {
           type: 'paragraph',
           text: `${col0Text} ${col1Text}`,
           isBold: rawRows[0][1].blocks.some((b) => b.type === 'paragraph' && Boolean(b.isBold)),
         },
+        ...bottomCaptionBlocks,
       ];
     }
   } else if (rawRows.length === 1 && rawRows[0].length === 1) {
     const col0Text = rawRows[0][0].text.replace(/\s+/g, ' ').trim();
     if (ACTION_HEADER_REGEX.test(col0Text)) {
-      return [...captionBlocks, { type: 'paragraph', text: col0Text, isBold: true }];
+      return [...topCaptionBlocks, { type: 'paragraph', text: col0Text, isBold: true }, ...bottomCaptionBlocks];
     }
   }
 
@@ -794,7 +887,9 @@ function extractTableNode(tblNode: Element, ctx: WalkContext): ContentBlock[] {
       hasSerialSignal = true;
       formSignalCount += 1;
     } else if (
+      /^제\s*목(?:\s*[:：]?.*)?$/.test(firstCellText) ||
       TITLE_LINE_REGEX.test(firstCellText) ||
+      FORM_CONTENT_LABEL_REGEX.test(firstCellText) ||
       OVERVIEW_HEADER_REGEX.test(firstCellText) ||
       LEGAL_HEADER_REGEX.test(firstCellText) ||
       FINDING_HEADER_REGEX.test(firstCellText) ||
@@ -808,7 +903,7 @@ function extractTableNode(tblNode: Element, ctx: WalkContext): ContentBlock[] {
 
   if (isFormLayoutTable) {
     for (const rowCells of rawRows) {
-      const col0Text = (rowCells[0]?.text || '').trim();
+      const col0Text = (rowCells[0]?.text || '').replace(/\s+/g, ' ').trim();
       const col1Blocks = rowCells[1]?.blocks || [];
       const col1Text = (rowCells[1]?.text || '').trim();
 
@@ -839,13 +934,21 @@ function extractTableNode(tblNode: Element, ctx: WalkContext): ContentBlock[] {
           formFlattenedBlocks.push({ type: 'paragraph', text: col0Text, isBold: true });
           formFlattenedBlocks.push(...col1Blocks);
         }
+      } else if (FORM_LABEL_LINE_REGEX.test(col0Text)) {
+        // Skip left-column form labels like '내 용', '구 분', '관련부서' (and header row '| 구 분 | 내 용 |')
+        for (const c of rowCells.slice(1)) {
+          const cellTrimmed = (c.text || '').replace(/\s+/g, ' ').trim();
+          if (!FORM_LABEL_LINE_REGEX.test(cellTrimmed)) {
+            formFlattenedBlocks.push(...c.blocks);
+          }
+        }
       } else {
         for (const c of rowCells) {
           formFlattenedBlocks.push(...c.blocks);
         }
       }
     }
-    return [...captionBlocks, ...formFlattenedBlocks];
+    return [...topCaptionBlocks, ...formFlattenedBlocks, ...bottomCaptionBlocks];
   }
 
   // Otherwise, preserve full grid structure (colSpan, rowSpan, widths, header, shading, alignment)!
@@ -948,7 +1051,7 @@ function extractTableNode(tblNode: Element, ctx: WalkContext): ContentBlock[] {
     rows: richRows,
   };
 
-  return [...captionBlocks, { type: 'table', table: tableData }];
+  return [...topCaptionBlocks, { type: 'table', table: tableData }, ...bottomCaptionBlocks];
 }
 
 function walkContainer(
@@ -960,62 +1063,7 @@ function walkContainer(
     if (child.nodeType !== Node.ELEMENT_NODE) continue;
     const el = child as Element;
     if (el.localName === 'p') {
-      const { text, isBold, align } = extractParagraphDirectInfo(el, ctx);
-      if (text) {
-        const rawLines = text.split('\n').map((s) => s.trim()).filter(Boolean);
-        const containsStructuredBoundary = rawLines.some(
-          (l) =>
-            SERIAL_REGEX.test(l) ||
-            TITLE_LINE_REGEX.test(l) ||
-            OVERVIEW_HEADER_REGEX.test(l) ||
-            LEGAL_HEADER_REGEX.test(l) ||
-            FINDING_HEADER_REGEX.test(l) ||
-            ACTION_HEADER_REGEX.test(l) ||
-            TABLE_CAPTION_REGEX.test(l) ||
-            UNIT_OR_NOTE_LINE_REGEX.test(l)
-        );
-        if (
-          isBold &&
-          rawLines.length > 1 &&
-          !containsStructuredBoundary &&
-          text.length <= 160 &&
-          !isSentenceEnding(text)
-        ) {
-          blocks.push({ type: 'paragraph', text: rawLines.join(' '), isBold, align });
-        } else {
-          for (const subLine of rawLines) {
-            blocks.push({ type: 'paragraph', text: subLine, isBold, align });
-          }
-        }
-      }
-
-      // Walk nested tables and drawing shape subLists in document order
-      const nestedContainers = Array.from(el.getElementsByTagName('*')).filter(
-        (sub) => sub.localName === 'tbl' || sub.localName === 'subList'
-      );
-      for (const sub of nestedContainers) {
-        let parent = sub.parentElement;
-        let insideHandledContainer = false;
-        while (parent && parent !== el) {
-          if (
-            parent.localName === 'tbl' ||
-            parent.localName === 'subList' ||
-            parent.localName === 'footNote' ||
-            parent.localName === 'endNote'
-          ) {
-            insideHandledContainer = true;
-            break;
-          }
-          parent = parent.parentElement;
-        }
-        if (!insideHandledContainer) {
-          if (sub.localName === 'tbl') {
-            blocks.push(...extractTableNode(sub, ctx));
-          } else if (sub.localName === 'subList') {
-            walkContainer(sub, blocks, ctx);
-          }
-        }
-      }
+      walkParagraphInOrder(el, blocks, ctx);
     } else if (el.localName === 'tbl') {
       blocks.push(...extractTableNode(el, ctx));
     } else if (el.localName !== 'secPr' && el.localName !== 'ctrl') {
@@ -1054,6 +1102,10 @@ const SENTENCE_ENDING_REGEX = /(?:다|요|음|함|임|됨|니다)\.?(?:\s*(?:⟪
 const NOUN_ENDING_FALSE_SENTENCE_REGEX =
   /(?:포함|미포함|불포함|결함|책임|위임|재위임|선임|해임|겸임|전임|연임|부임|신임|모임|다짐|처음|다음)(?:\s*(?:⟪FN:\d+:\d+⟫|\[주\d+\]))*$/;
 const METADATA_LABEL_REGEX = /^(?:대상|기간|일시|장소|인원|예산|금액|근거|비고|출처|참고|소속|부서|기관)\s*[:：]/;
+const FORM_CONTENT_LABEL_REGEX =
+  /^(?:내\s*용|세\s*부\s*내\s*용|감\s*사\s*내\s*용|지\s*적\s*내\s*용|처\s*분\s*(?:요\s*구\s*)?내\s*용)$/;
+const FORM_LABEL_LINE_REGEX =
+  /^(?:\[|【|\()?\s*(?:구\s*분|내\s*용|세\s*부\s*내\s*용|감\s*사\s*내\s*용|지\s*적\s*내\s*용|처\s*분\s*(?:요\s*구\s*)?내\s*용|처\s*분\s*종\s*류|관\s*련\s*부\s*서|대\s*상\s*부\s*서|대\s*상\s*기\s*관|소\s*관\s*부\s*서|일\s*련\s*번\s*호|비\s*고)\s*(?:\]|】|\))?\s*[:：]?$/;
 
 function isSentenceEnding(line: string): boolean {
   const trimmed = line.trim();
@@ -1081,7 +1133,8 @@ function isDisqualifiedAsSubtitle(line: string): boolean {
     ACTION_HEADER_REGEX.test(line) ||
     TABLE_CAPTION_REGEX.test(line) ||
     UNIT_OR_NOTE_LINE_REGEX.test(line) ||
-    SERIAL_REGEX.test(line)
+    SERIAL_REGEX.test(line) ||
+    FORM_LABEL_LINE_REGEX.test(line.replace(/\s+/g, ' ').trim())
   ) {
     return true;
   }
@@ -1169,7 +1222,8 @@ function isSubtitleParagraph(
     ACTION_HEADER_REGEX.test(line) ||
     TABLE_CAPTION_REGEX.test(line) ||
     UNIT_OR_NOTE_LINE_REGEX.test(line) ||
-    SERIAL_REGEX.test(line)
+    SERIAL_REGEX.test(line) ||
+    FORM_LABEL_LINE_REGEX.test(line.replace(/\s+/g, ' ').trim())
   ) {
     return { isSub: false, cleanSubtitle: '' };
   }
@@ -1299,15 +1353,20 @@ function isSubtitleParagraph(
         return { isSub: true, cleanSubtitle: stripHeadingPrefix(line) };
       }
 
-      // Guard: if we are NOT inside an inner '업무 개요' and this intervening line is itself
-      // a valid immediate subtitle (e.g. idx was a bullet at the end of Finding 1 and j is
-      // the real Subtitle 2), NEVER steal its legal/finding header!
-      if (!sawOverview && matchesHeaderImmediatelyAfter(blocks, j, currentMode)) {
+      // Guard: if this intervening line is itself a valid immediate subtitle (even after an overview
+      // header, when j is a strong numbered/bold heading right before '관계법령'), NEVER steal its header!
+      const isNextStrongSubtitle =
+        (Boolean(next.isBold) || STRONG_HEADING_PREFIX_REGEX.test(nextLine)) &&
+        !METADATA_LABEL_REGEX.test(nextLine);
+      if (
+        (!sawOverview || isNextStrongSubtitle) &&
+        matchesHeaderImmediatelyAfter(blocks, j, currentMode)
+      ) {
         return { isSub: false, cleanSubtitle: '' };
       }
 
       // Also abort if we hit another strong heading before any legal/finding header
-      if (!sawOverview && (Boolean(next.isBold) || STRONG_HEADING_PREFIX_REGEX.test(nextLine))) {
+      if (!sawOverview && isNextStrongSubtitle) {
         return { isSub: false, cleanSubtitle: '' };
       }
 
@@ -1663,7 +1722,7 @@ export async function parseHwpxFile(
     | { type: 'paragraph'; text: string }
     | undefined;
   const documentTitle = clampString(
-    resolveFootnoteTokens(hpfTitle || firstParagraph?.text || baseName),
+    baseName || resolveFootnoteTokens(hpfTitle || firstParagraph?.text || '감사 결과 보고서'),
     300
   );
 

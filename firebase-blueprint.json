@@ -224,6 +224,33 @@
         }
       },
       "required": ["uid", "label", "grantedBy", "createdAt"]
+    },
+    "UserFavorite": {
+      "title": "UserFavorite",
+      "description": "User-scoped saved favorite audit case link for cross-device synchronization.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the user who saved the favorite.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "caseId": {
+          "type": "string",
+          "description": "Referenced AuditCase document ID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the favorite was saved."
+        }
+      },
+      "required": ["userId", "caseId", "createdAt"]
     }
   },
   "firestore": {
@@ -244,6 +271,12 @@
         "$ref": "#/entities/AdminUser"
       },
       "description": "Delegated administrator accounts authorized to manage HWPX uploads and audit cases."
+    },
+    "/userFavorites/{favoriteId}": {
+      "schema": {
+        "$ref": "#/entities/UserFavorite"
+      },
+      "description": "User-owned favorite audit case entries synchronized across devices via Google sign-in."
     }
   }
 }

@@ -129,6 +129,14 @@ service cloud.firestore {
         && data.createdAt is timestamp;
     }
 
+    function isValidUserFavorite(data) {
+      return data.keys().hasAll(['userId', 'caseId', 'createdAt'])
+        && data.keys().hasOnly(['userId', 'caseId', 'createdAt'])
+        && isValidId(data.userId)
+        && isValidId(data.caseId)
+        && data.createdAt is timestamp;
+    }
+
     // 4. Collection Rules
 
     // Uploaded HWPX Audit Result Files (Admin-managed)
@@ -204,6 +212,30 @@ service cloud.firestore {
         && incoming().diff(existing()).affectedKeys().hasOnly(['label'])
         && isBootstrapAdmin();
       allow delete: if isValidId(adminUid) && isBootstrapAdmin();
+    }
+
+    // User-Scoped Favorite Audit Cases (Personal Cross-Device Sync)
+    match /userFavorites/{favoriteId} {
+      allow get: if isVerifiedUser()
+        && isValidId(favoriteId)
+        && existing().userId == request.auth.uid;
+      allow list: if isVerifiedUser()
+        && existing().userId == request.auth.uid;
+      allow create: if isVerifiedUser()
+        && isValidId(favoriteId)
+        && isValidUserFavorite(incoming())
+        && incoming().userId == request.auth.uid
+        && favoriteId == incoming().userId + '_' + incoming().caseId
+        && incoming().createdAt == request.time
+        && exists(/databases/$(database)/documents/auditCases/$(incoming().caseId))
+        && (
+          get(/databases/$(database)/documents/auditCases/$(incoming().caseId)).data.status == 'published'
+          || isAdmin()
+        );
+      allow update: if false;
+      allow delete: if isVerifiedUser()
+        && isValidId(favoriteId)
+        && existing().userId == request.auth.uid;
     }
   }
 }

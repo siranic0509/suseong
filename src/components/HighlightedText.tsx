@@ -15,10 +15,17 @@ export const HighlightedText: React.FC<HighlightedTextProps> = ({
   terms,
   className = '',
 }) => {
+  const seenLower = new Set<string>();
   const cleanTerms = terms
     .map((t) => t.trim())
     .filter((t) => t.length >= 1)
-    .sort((a, b) => b.length - a.length);
+    .sort((a, b) => b.length - a.length)
+    .filter((t) => {
+      const lower = t.toLowerCase();
+      if (seenLower.has(lower)) return false;
+      seenLower.add(lower);
+      return true;
+    });
 
   if (!text || cleanTerms.length === 0) {
     return <span className={className}>{text}</span>;
@@ -30,11 +37,14 @@ export const HighlightedText: React.FC<HighlightedTextProps> = ({
   return (
     <span className={className}>
       {parts.map((part, idx) => {
-        const isMatch = cleanTerms.some(
-          (term) => part.toLowerCase() === term.toLowerCase()
-        );
+        const lowerPart = part.toLowerCase();
+        const isMatch =
+          part.length > 0 && cleanTerms.some((term) => lowerPart === term.toLowerCase());
         return isMatch ? (
-          <mark key={idx} className="audit-highlight">
+          <mark
+            key={idx}
+            className="audit-highlight bg-yellow-200 text-slate-900 px-0.5 rounded-[2px] font-semibold"
+          >
             {part}
           </mark>
         ) : (

@@ -1,45 +1,97 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
-  ChevronDown,
-  ChevronUp,
+  Cloud,
   Download,
   FileText,
-  Loader2,
+  LogIn,
   RotateCcw,
   Search,
   SlidersHorizontal,
-  Sparkles,
+  Star,
+  Trash2,
   X,
 } from 'lucide-react';
 import { AUDIT_CATEGORIES, type AuditCaseRecord } from '../types/audit';
 import { generateSampleHwpxBlob } from '../lib/hwpxParser';
 import { fetchAiSummaryForCase } from '../lib/aiSummaryClient';
-import { HighlightedText } from './HighlightedText';
-import { RichAuditContent } from './RichAuditContent';
+import { AuditCaseCard } from './AuditCaseCard';
+import { ConfirmModal } from './ConfirmModal';
+
+function getReportDisplayName(fileName: string): string {
+  return (fileName || '').replace(/\.hwpx$/i, '').trim() || '미분류 감사자료';
+}
 
 interface SearchPortalProps {
   cases: AuditCaseRecord[];
   isLoading: boolean;
   isAdmin: boolean;
+  userEmail?: string | null;
+  isFavoritesCloudSynced?: boolean;
+  isFavoritesSyncing?: boolean;
+  authBusy?: boolean;
+  onSignInForFavorites?: () => void;
+  viewMode?: 'search' | 'favorites';
+  favoriteIds: string[];
+  onToggleFavorite: (id: string) => void;
+  onClearFavorites: () => void;
   onNavigateAdmin: () => void;
+  onNavigateSearch?: () => void;
 }
 
 export const SearchPortal: React.FC<SearchPortalProps> = ({
   cases,
   isLoading,
   isAdmin,
+  userEmail = null,
+  isFavoritesCloudSynced = false,
+  isFavoritesSyncing = false,
+  authBusy = false,
+  onSignInForFavorites,
+  viewMode = 'search',
+  favoriteIds,
+  onToggleFavorite,
+  onClearFavorites,
   onNavigateAdmin,
+  onNavigateSearch,
 }) => {
+  const isFavoritesView = viewMode === 'favorites';
+
   const [inputText, setInputText] = useState('');
   const [queryText, setQueryText] = useState('');
   const [selectedCategory, setSelectedCategory] = useState<string>('전체');
   const [selectedYear, setSelectedYear] = useState<string>('전체');
-  const [sortBy, setSortBy] = useState<'relevance' | 'year' | 'title'>('relevance');
+  const [selectedReport, setSelectedReport] = useState<string>('전체');
+  const [sortBy, setSortBy] = useState<'saved' | 'relevance' | 'year' | 'title'>(
+    isFavoritesView ? 'saved' : 'relevance'
+  );
   const [summaryById, setSummaryById] = useState<Record<string, string>>({});
   const [summaryLoadingIds, setSummaryLoadingIds] = useState<Record<string, boolean>>({});
   const [summaryErrorById, setSummaryErrorById] = useState<Record<string, string>>({});
   const [summaryVisibleIds, setSummaryVisibleIds] = useState<Record<string, boolean>>({});
   const [collapsedIds, setCollapsedIds] = useState<Record<string, boolean>>({});
+  const [clearConfirmOpen, setClearConfirmOpen] = useState(false);
+
+  useEffect(() => {
+    setInputText('');
+    setQueryText('');
+    setSelectedCategory('전체');
+    setSelectedYear('전체');
+    setSelectedReport('전체');
+    setSortBy(viewMode === 'favorites' ? 'saved' : 'relevance');
+  }, [viewMode]);
+
+  const favoriteIdSet = useMemo(() => new Set(favoriteIds), [favoriteIds]);
+
+  const favoriteOrderMap = useMemo(() => {
+    const map = new Map<string, number>();
+    favoriteIds.forEach((id, idx) => map.set(id, idx));
+    return map;
+  }, [favoriteIds]);
+
+  const baseCases = useMemo(() => {
+    if (!isFavoritesView) return cases;
+    return cases.filter((c) => favoriteIdSet.has(c.id));
+  }, [cases, favoriteIdSet, isFavoritesView]);
 
   const searchTerms = useMemo(
     () =>
@@ -52,32 +104,67 @@ export const SearchPortal: React.FC<SearchPortalProps> = ({
   );
 
   const availableYears = useMemo(() => {
-    return Array.from(new Set(cases.map((c) => c.auditYear))).sort((a, b) => b - a);
-  }, [cases]);
+    return Array.from(new Set(baseCases.map((c) => c.auditYear))).sort((a, b) => b - a);
+  }, [baseCases]);
+
+  const availableReports = useMemo(() => {
+    const yearFiltered =
+      selectedYear === '전체'
+        ? baseCases
+        : baseCases.filter((c) => String(c.auditYear) === selectedYear);
+
+    const reportYearMap = new Map<string, number>();
+    for (const c of yearFiltered) {
+      const label = getReportDisplayName(c.fileName);
+      const prevYear = reportYearMap.get(label) ?? 0;
+      if (c.auditYear > prevYear) {
+        reportYearMap.set(label, c.auditYear);
+      }
+    }
+
+    return Array.from(reportYearMap.entries())
+      .sort((a, b) => {
+        if (b[1] !== a[1]) return b[1] - a[1];
+        return a[0].localeCompare(b[0], 'ko');
+      })
+      .map(([name]) => name);
+  }, [baseCases, selectedYear]);
+
+  useEffect(() => {
+    if (selectedReport !== '전체' && !availableReports.includes(selectedReport)) {
+      setSelectedReport('전체');
+    }
+  }, [availableReports, selectedReport]);
 
   const categoryCounts = useMemo(() => {
     const map = new Map<string, number>();
-    map.set('전체', cases.length);
+    map.set('전체', baseCases.length);
     for (const cat of AUDIT_CATEGORIES) {
       map.set(cat, 0);
     }
-    for (const c of cases) {
+    for (const c of baseCases) {
       map.set(c.category, (map.get(c.category) || 0) + 1);
     }
     return map;
-  }, [cases]);
+  }, [baseCases]);
 
   const hasActiveFilters =
-    queryText.trim() !== '' || selectedCategory !== '전체' || selectedYear !== '전체';
+    queryText.trim() !== '' ||
+    selectedCategory !== '전체' ||
+    selectedYear !== '전체' ||
+    selectedReport !== '전체';
 
   const filteredCases = useMemo(() => {
-    if (!hasActiveFilters) return [];
+    if (!isFavoritesView && !hasActiveFilters) return [];
     const lowerTerms = searchTerms.map((t) => t.toLowerCase());
 
-    const scored = cases
+    const scored = baseCases
       .filter((item) => {
         if (selectedCategory !== '전체' && item.category !== selectedCategory) return false;
         if (selectedYear !== '전체' && String(item.auditYear) !== selectedYear) return false;
+        if (selectedReport !== '전체' && getReportDisplayName(item.fileName) !== selectedReport) {
+          return false;
+        }
         if (lowerTerms.length === 0) return true;
 
         const subText = (item.subItems || [])
@@ -110,6 +197,11 @@ export const SearchPortal: React.FC<SearchPortalProps> = ({
       });
 
     scored.sort((a, b) => {
+      if (sortBy === 'saved' && isFavoritesView) {
+        const orderA = favoriteOrderMap.get(a.item.id) ?? Number.MAX_SAFE_INTEGER;
+        const orderB = favoriteOrderMap.get(b.item.id) ?? Number.MAX_SAFE_INTEGER;
+        if (orderA !== orderB) return orderB - orderA; // Most recently favorited first
+      }
       if (sortBy === 'relevance' && lowerTerms.length > 0 && b.score !== a.score) {
         return b.score - a.score;
       }
@@ -130,7 +222,17 @@ export const SearchPortal: React.FC<SearchPortalProps> = ({
     });
 
     return scored.map((s) => s.item);
-  }, [cases, hasActiveFilters, searchTerms, selectedCategory, selectedYear, sortBy]);
+  }, [
+    baseCases,
+    favoriteOrderMap,
+    hasActiveFilters,
+    isFavoritesView,
+    searchTerms,
+    selectedCategory,
+    selectedReport,
+    selectedYear,
+    sortBy,
+  ]);
 
   const handleSearchSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -142,6 +244,7 @@ export const SearchPortal: React.FC<SearchPortalProps> = ({
     setQueryText('');
     setSelectedCategory('전체');
     setSelectedYear('전체');
+    setSelectedReport('전체');
   };
 
   const toggleCardCollapse = (id: string) => {
@@ -213,162 +316,269 @@ export const SearchPortal: React.FC<SearchPortalProps> = ({
     URL.revokeObjectURL(url);
   };
 
+  const showResultsHeaderBar = isFavoritesView
+    ? baseCases.length > 0
+    : hasActiveFilters && filteredCases.length > 0;
+
   return (
     <div className="max-w-[1180px] mx-auto px-4 sm:px-6 lg:px-8 py-8 space-y-6">
-      {/* Search Hero Block */}
+      {/* Hero / Header Block */}
       <section className="bg-white border border-slate-200 rounded-xl p-6 lg:p-8 space-y-5">
         <div className="flex flex-col md:flex-row md:items-end justify-between gap-4">
           <div className="space-y-1.5">
-            <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-slate-900">
-              수성구 감사 사례 검색 웹앱
-            </h1>
-            <p className="text-sm text-slate-600">
-              한글(.hwpx) 감사 결과 보고서에서 추출된 제목, 관계법령 및 판단기준, 감사결과 확인된 문제점, 주석 및 표 자료를 조회합니다.
-            </p>
-          </div>
-          <div className="flex items-center gap-4 text-xs text-slate-500 tabular-nums shrink-0">
-            <span>
-              전체 공개 사례 <strong className="text-slate-900 font-semibold">{cases.length}건</strong>
-            </span>
-            {hasActiveFilters && (
+            {isFavoritesView ? (
               <>
-                <span aria-hidden="true">·</span>
+                <div className="inline-flex items-center gap-2 text-amber-600">
+                  <Star className="w-5 h-5 fill-amber-400 text-amber-500" aria-hidden="true" />
+                  <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-slate-900">
+                    즐겨찾기 감사사례
+                  </h1>
+                </div>
+                <p className="text-sm text-slate-600">
+                  자주 확인하는 감사 사례를 별도로 모아보고 키워드·분류·연도별로 바로 찾아볼 수 있습니다.
+                </p>
+                <div className="flex flex-wrap items-center gap-2.5 pt-1 text-xs">
+                  {isFavoritesCloudSynced ? (
+                    <span className="inline-flex items-center gap-1.5 text-emerald-700 font-medium">
+                      <Cloud className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>
+                        {isFavoritesSyncing
+                          ? 'Google 계정에 즐겨찾기를 동기화하는 중...'
+                          : `${userEmail || 'Google 계정'}에 자동 동기화됨 (다른 기기에서도 동일하게 유지)`}
+                      </span>
+                    </span>
+                  ) : (
+                    <>
+                      <span className="text-slate-500">
+                        현재 브라우저에 임시 저장 중 · Google 로그인 시 계정에 자동 동기화됩니다.
+                      </span>
+                      {onSignInForFavorites && (
+                        <button
+                          type="button"
+                          disabled={authBusy}
+                          onClick={onSignInForFavorites}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-blue-900 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-lg transition-colors whitespace-nowrap disabled:opacity-50"
+                        >
+                          <LogIn className="w-3.5 h-3.5" aria-hidden="true" />
+                          <span>Google 로그인하여 동기화</span>
+                        </button>
+                      )}
+                    </>
+                  )}
+                </div>
+              </>
+            ) : (
+              <>
+                <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-slate-900">
+                  수성구 감사 사례 검색 웹앱
+                </h1>
+                <p className="text-sm text-slate-600">
+                  AI 활용 수성구 자체감사 통합검색 Tool
+                </p>
+              </>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-3 text-xs text-slate-500 tabular-nums shrink-0">
+            {isFavoritesView ? (
+              <>
                 <span>
-                  검색 결과 <strong className="text-blue-900 font-semibold">{filteredCases.length}건</strong>
+                  저장된 즐겨찾기{' '}
+                  <strong className="text-slate-900 font-semibold">{baseCases.length}건</strong>
                 </span>
+                {hasActiveFilters && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span>
+                      필터 결과{' '}
+                      <strong className="text-blue-900 font-semibold">{filteredCases.length}건</strong>
+                    </span>
+                  </>
+                )}
+                {baseCases.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setClearConfirmOpen(true)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 rounded-lg transition-colors whitespace-nowrap"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>전체 해제</span>
+                  </button>
+                )}
+              </>
+            ) : (
+              <>
+                <span>
+                  전체 공개 사례{' '}
+                  <strong className="text-slate-900 font-semibold">{cases.length}건</strong>
+                </span>
+                {hasActiveFilters && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span>
+                      검색 결과{' '}
+                      <strong className="text-blue-900 font-semibold">{filteredCases.length}건</strong>
+                    </span>
+                  </>
+                )}
               </>
             )}
           </div>
         </div>
 
         {/* Dominant Search Input & Submit Button */}
-        <form onSubmit={handleSearchSubmit} className="flex flex-col sm:flex-row items-stretch gap-2.5">
-          <div className="relative flex-1">
-            <Search
-              className="w-5 h-5 text-slate-400 absolute left-4 top-1/2 -translate-y-1/2 pointer-events-none"
-              aria-hidden="true"
-            />
-            <input
-              type="text"
-              value={inputText}
-              onChange={(e) => setInputText(e.target.value)}
-              placeholder="검색할 키워드를 입력하세요 (예: 수의계약, 기간제근로자, 면접, 출장여비 등)"
-              aria-label="감사사례 키워드 검색"
-              className="w-full pl-12 pr-11 py-3.5 text-base bg-slate-50 border border-slate-300 rounded-lg text-slate-900 placeholder:text-slate-400 focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-900/20 focus:border-blue-900 transition-colors"
-            />
-            {inputText && (
-              <button
-                type="button"
-                onClick={() => {
-                  setInputText('');
-                  setQueryText('');
-                }}
-                aria-label="검색어 지우기"
-                className="absolute right-3 top-1/2 -translate-y-1/2 p-1.5 text-slate-400 hover:text-slate-700 rounded-md hover:bg-slate-200/60 transition-colors"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            )}
-          </div>
-          <button
-            type="submit"
-            className="inline-flex items-center justify-center gap-2 px-6 py-3.5 text-sm font-semibold text-white bg-blue-900 hover:bg-blue-800 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <Search className="w-4 h-4" aria-hidden="true" />
-            <span>검색</span>
-          </button>
-        </form>
+        {(!isFavoritesView || baseCases.length > 0) && (
+          <form onSubmit={handleSearchSubmit} className="flex flex-col sm:flex-row items-stretch gap-2.5">
+            <div className="relative flex-1">
+              <Search
+                className="w-5 h-5 text-slate-400 absolute left-4 top-1/2 -translate-y-1/2 pointer-events-none"
+                aria-hidden="true"
+              />
+              <input
+                type="text"
+                value={inputText}
+                onChange={(e) => setInputText(e.target.value)}
+                placeholder={
+                  isFavoritesView
+                    ? '즐겨찾기 사례 내 키워드 검색 (예: 수의계약, 기간제근로자)'
+                    : '검색할 키워드를 입력하세요 (예: 수의계약, 기간제근로자, 면접, 출장여비 등)'
+                }
+                aria-label={isFavoritesView ? '즐겨찾기 감사사례 검색' : '감사사례 키워드 검색'}
+                className="w-full pl-12 pr-11 py-3.5 text-base bg-slate-50 border border-slate-300 rounded-lg text-slate-900 placeholder:text-slate-400 focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-900/20 focus:border-blue-900 transition-colors"
+              />
+              {inputText && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setInputText('');
+                    setQueryText('');
+                  }}
+                  aria-label="검색어 지우기"
+                  className="absolute right-3 top-1/2 -translate-y-1/2 p-1.5 text-slate-400 hover:text-slate-700 rounded-md hover:bg-slate-200/60 transition-colors"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              )}
+            </div>
+            <button
+              type="submit"
+              className="inline-flex items-center justify-center gap-2 px-6 py-3.5 text-sm font-semibold text-white bg-blue-900 hover:bg-blue-800 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Search className="w-4 h-4" aria-hidden="true" />
+              <span>검색</span>
+            </button>
+          </form>
+        )}
       </section>
 
       {/* Category & Toolbar Controls */}
-      <section className="space-y-3">
-        <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
-          {(['전체', ...AUDIT_CATEGORIES] as const).map((cat) => {
-            const count = categoryCounts.get(cat) || 0;
-            const active = selectedCategory === cat;
-            return (
-              <button
-                key={cat}
-                type="button"
-                onClick={() => setSelectedCategory(cat)}
-                className={`px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 tabular-nums ${
-                  active
-                    ? 'bg-slate-900 text-white border-slate-900'
-                    : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-100 hover:text-slate-900'
-                }`}
-              >
-                {cat} ({count})
-              </button>
-            );
-          })}
-        </div>
-
-        <div className="flex flex-wrap items-center justify-between gap-3 bg-white border border-slate-200 rounded-xl px-4 py-3">
-          <div className="flex flex-wrap items-center gap-3">
-            <div className="flex items-center gap-1.5 text-xs font-medium text-slate-600">
-              <SlidersHorizontal className="w-3.5 h-3.5" />
-              <span>정렬 및 필터</span>
-            </div>
-
-            <select
-              value={selectedYear}
-              onChange={(e) => setSelectedYear(e.target.value)}
-              aria-label="감사연도 필터"
-              className="px-3 py-1.5 text-xs font-medium bg-slate-50 border border-slate-200 rounded-lg text-slate-800 focus:outline-none focus:border-blue-900 tabular-nums"
-            >
-              <option value="전체">전체 연도</option>
-              {availableYears.map((y) => (
-                <option key={y} value={String(y)}>
-                  {y}년
-                </option>
-              ))}
-            </select>
-
-            <select
-              value={sortBy}
-              onChange={(e) => setSortBy(e.target.value as 'relevance' | 'year' | 'title')}
-              aria-label="정렬 기준"
-              className="px-3 py-1.5 text-xs font-medium bg-slate-50 border border-slate-200 rounded-lg text-slate-800 focus:outline-none focus:border-blue-900"
-            >
-              <option value="relevance">관련도·일련번호순</option>
-              <option value="year">감사연도순</option>
-              <option value="title">제목순</option>
-            </select>
-
-            {hasActiveFilters && (
-              <button
-                type="button"
-                onClick={handleResetFilters}
-                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 rounded-lg hover:bg-slate-100 transition-colors whitespace-nowrap"
-              >
-                <RotateCcw className="w-3.5 h-3.5" />
-                <span>초기화</span>
-              </button>
-            )}
+      {(!isFavoritesView || baseCases.length > 0) && (
+        <section className="space-y-3">
+          <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
+            {(['전체', ...AUDIT_CATEGORIES] as const).map((cat) => {
+              const count = categoryCounts.get(cat) || 0;
+              const active = selectedCategory === cat;
+              return (
+                <button
+                  key={cat}
+                  type="button"
+                  onClick={() => setSelectedCategory(cat)}
+                  className={`px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 tabular-nums ${
+                    active
+                      ? 'bg-slate-900 text-white border-slate-900'
+                      : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-100 hover:text-slate-900'
+                  }`}
+                >
+                  {cat} ({count})
+                </button>
+              );
+            })}
           </div>
 
-          {hasActiveFilters && filteredCases.length > 0 && (
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={() => handleToggleAllCollapse(false)}
-                className="px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 bg-slate-50 border border-slate-200 rounded-lg hover:bg-slate-100 transition-colors whitespace-nowrap"
-              >
-                모두 펼치기
-              </button>
-              <button
-                type="button"
-                onClick={() => handleToggleAllCollapse(true)}
-                className="px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 bg-slate-50 border border-slate-200 rounded-lg hover:bg-slate-100 transition-colors whitespace-nowrap"
-              >
-                제목만 보기
-              </button>
-            </div>
-          )}
-        </div>
-      </section>
+          <div className="flex flex-wrap items-center justify-between gap-3 bg-white border border-slate-200 rounded-xl px-4 py-3">
+            <div className="flex flex-wrap items-center gap-3">
+              <div className="flex items-center gap-1.5 text-xs font-medium text-slate-600">
+                <SlidersHorizontal className="w-3.5 h-3.5" />
+                <span>정렬 및 필터</span>
+              </div>
 
-      {/* Card List Search Results */}
+              <select
+                value={selectedYear}
+                onChange={(e) => setSelectedYear(e.target.value)}
+                aria-label="감사연도 필터"
+                className="px-3 py-1.5 text-xs font-medium bg-slate-50 border border-slate-200 rounded-lg text-slate-800 focus:outline-none focus:border-blue-900 tabular-nums"
+              >
+                <option value="전체">전체 연도</option>
+                {availableYears.map((y) => (
+                  <option key={y} value={String(y)}>
+                    {y}년
+                  </option>
+                ))}
+              </select>
+
+              <select
+                value={selectedReport}
+                onChange={(e) => setSelectedReport(e.target.value)}
+                aria-label="감사 사례별 필터"
+                className="px-3 py-1.5 text-xs font-medium bg-slate-50 border border-slate-200 rounded-lg text-slate-800 focus:outline-none focus:border-blue-900 max-w-[260px] sm:max-w-[320px] truncate"
+              >
+                <option value="전체">감사 사례별 (전체)</option>
+                {availableReports.map((reportName) => (
+                  <option key={reportName} value={reportName}>
+                    {reportName}
+                  </option>
+                ))}
+              </select>
+
+              <select
+                value={sortBy}
+                onChange={(e) =>
+                  setSortBy(e.target.value as 'saved' | 'relevance' | 'year' | 'title')
+                }
+                aria-label="정렬 기준"
+                className="px-3 py-1.5 text-xs font-medium bg-slate-50 border border-slate-200 rounded-lg text-slate-800 focus:outline-none focus:border-blue-900"
+              >
+                {isFavoritesView && <option value="saved">최근 저장순</option>}
+                <option value="relevance">관련도·일련번호순</option>
+                <option value="year">감사연도순</option>
+                <option value="title">제목순</option>
+              </select>
+
+              {hasActiveFilters && (
+                <button
+                  type="button"
+                  onClick={handleResetFilters}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 rounded-lg hover:bg-slate-100 transition-colors whitespace-nowrap"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  <span>초기화</span>
+                </button>
+              )}
+            </div>
+
+            {showResultsHeaderBar && filteredCases.length > 0 && (
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => handleToggleAllCollapse(false)}
+                  className="px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 bg-slate-50 border border-slate-200 rounded-lg hover:bg-slate-100 transition-colors whitespace-nowrap"
+                >
+                  모두 펼치기
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleToggleAllCollapse(true)}
+                  className="px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 bg-slate-50 border border-slate-200 rounded-lg hover:bg-slate-100 transition-colors whitespace-nowrap"
+                >
+                  제목만 보기
+                </button>
+              </div>
+            )}
+          </div>
+        </section>
+      )}
+
+      {/* Card List Search Results / Favorites */}
       {isLoading ? (
         <div className="space-y-5">
           {[1, 2, 3].map((n) => (
@@ -382,7 +592,43 @@ export const SearchPortal: React.FC<SearchPortalProps> = ({
             </div>
           ))}
         </div>
-      ) : cases.length === 0 ? (
+      ) : isFavoritesView && baseCases.length === 0 ? (
+        <div className="bg-white border border-slate-200 rounded-xl p-12 text-center max-w-2xl mx-auto">
+          <div className="w-12 h-12 rounded-xl bg-amber-50 text-amber-500 flex items-center justify-center mx-auto mb-4">
+            <Star className="w-6 h-6" />
+          </div>
+          <h2 className="text-lg font-semibold text-slate-900">
+            저장된 즐겨찾기 감사사례가 없습니다
+          </h2>
+          <p className="text-sm text-slate-600 mt-2 leading-relaxed">
+            <strong>사례 검색</strong>에서 감사사례 카드 상단의 <strong>즐겨찾기</strong> 버튼을 누르면 이 탭에서 언제든 다시 모아볼 수 있습니다.
+            {!isFavoritesCloudSynced && ' Google 계정으로 로그인하면 다른 기기에서도 즐겨찾기가 자동 동기화됩니다.'}
+          </p>
+          <div className="flex flex-wrap items-center justify-center gap-3 mt-6">
+            {onNavigateSearch && (
+              <button
+                type="button"
+                onClick={onNavigateSearch}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-medium text-white bg-blue-900 rounded-lg hover:bg-blue-800 transition-colors"
+              >
+                <Search className="w-4 h-4" />
+                <span>사례 검색으로 이동</span>
+              </button>
+            )}
+            {!isFavoritesCloudSynced && onSignInForFavorites && (
+              <button
+                type="button"
+                disabled={authBusy}
+                onClick={onSignInForFavorites}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 transition-colors disabled:opacity-50"
+              >
+                <LogIn className="w-4 h-4" />
+                <span>Google 로그인하여 동기화</span>
+              </button>
+            )}
+          </div>
+        </div>
+      ) : !isFavoritesView && cases.length === 0 ? (
         <div className="bg-white border border-slate-200 rounded-xl p-12 text-center max-w-2xl mx-auto">
           <div className="w-12 h-12 rounded-xl bg-slate-100 text-slate-500 flex items-center justify-center mx-auto mb-4">
             <FileText className="w-6 h-6" />
@@ -411,7 +657,7 @@ export const SearchPortal: React.FC<SearchPortalProps> = ({
             </button>
           </div>
         </div>
-      ) : !hasActiveFilters ? (
+      ) : !isFavoritesView && !hasActiveFilters ? (
         <div className="bg-white border border-slate-200 rounded-xl p-12 text-center max-w-2xl mx-auto">
           <div className="w-12 h-12 rounded-xl bg-blue-50 text-blue-900 flex items-center justify-center mx-auto mb-4">
             <Search className="w-6 h-6" />
@@ -420,16 +666,16 @@ export const SearchPortal: React.FC<SearchPortalProps> = ({
             검색어를 입력해 감사사례를 조회하세요
           </h2>
           <p className="text-sm text-slate-600 mt-2 leading-relaxed">
-            상단 검색창에 키워드를 입력한 뒤 <strong>검색</strong> 버튼 또는 <strong>Enter</strong> 키를 누르거나, 분류·감사연도를 선택하면 해당하는 감사사례가 표시됩니다.
+            상단 검색창에 키워드를 입력한 뒤 <strong>검색</strong> 버튼 또는 <strong>Enter</strong> 키를 누르거나, 분류·감사연도·감사 사례별 필터를 선택하면 해당하는 감사사례가 표시됩니다.
           </p>
         </div>
       ) : filteredCases.length === 0 ? (
         <div className="bg-white border border-slate-200 rounded-xl p-12 text-center">
           <h2 className="text-base font-semibold text-slate-900">
-            검색 조건과 일치하는 감사사례가 없습니다
+            검색 조건과 일치하는 {isFavoritesView ? '즐겨찾기 ' : ''}감사사례가 없습니다
           </h2>
           <p className="text-sm text-slate-600 mt-1.5">
-            검색어를 줄이거나 분류·연도 필터를 초기화해 다시 조회해 보세요.
+            검색어를 줄이거나 분류·연도·감사 사례별 필터를 초기화해 다시 조회해 보세요.
           </p>
           <button
             type="button"
@@ -443,12 +689,6 @@ export const SearchPortal: React.FC<SearchPortalProps> = ({
       ) : (
         <div className="space-y-5">
           {filteredCases.map((record) => {
-            const isCollapsed = Boolean(collapsedIds[record.id]);
-            const hasSubItems = record.subItems && record.subItems.length > 0;
-            const hasFootnotes = record.footnotes && record.footnotes.length > 0;
-
-            const displayFileName = (record.fileName || '').replace(/\.hwpx$/i, '');
-
             const isSummaryLoading = Boolean(summaryLoadingIds[record.id]);
             const summaryText = summaryById[record.id] || (record.aiSummary || '').trim();
             const summaryError = summaryErrorById[record.id];
@@ -457,242 +697,44 @@ export const SearchPortal: React.FC<SearchPortalProps> = ({
               (isSummaryLoading || Boolean(summaryText) || Boolean(summaryError));
 
             return (
-              <article
+              <AuditCaseCard
                 key={record.id}
-                className="bg-white border border-slate-200 rounded-xl overflow-hidden shadow-xs hover:border-blue-900/40 transition-colors"
-              >
-                {/* Card Header: Deep Navy Gradient Title Banner + Metadata + Actions */}
-                <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4 px-6 sm:px-7 py-5 bg-gradient-to-r from-[#0f1f45] via-[#173268] to-[#1e4489] text-white">
-                  <div className="space-y-2 min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-2 text-xs text-blue-100/85 tabular-nums">
-                      <span className="font-mono font-semibold text-sky-200">
-                        [{record.caseNumber || '일련번호: -'}]
-                      </span>
-                      <span aria-hidden="true" className="text-blue-300/50">
-                        ·
-                      </span>
-                      <span className="font-semibold text-white">{record.category}</span>
-                      <span aria-hidden="true" className="text-blue-300/50">
-                        ·
-                      </span>
-                      <span>{record.auditYear}년</span>
-                      <span aria-hidden="true" className="text-blue-300/50">
-                        ·
-                      </span>
-                      <span className="truncate max-w-xs">{displayFileName}</span>
-                    </div>
-
-                    <h2 className="text-lg sm:text-xl font-semibold text-white tracking-[0.005em] leading-snug">
-                      <HighlightedText text={record.title} terms={searchTerms} />
-                    </h2>
-                  </div>
-
-                  <div className="flex items-center gap-2 shrink-0">
-                    <button
-                      type="button"
-                      disabled={isSummaryLoading}
-                      onClick={() => handleToggleAiSummary(record)}
-                      className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 disabled:opacity-70 ${
-                        isSummaryVisible
-                          ? 'bg-sky-400/25 border-sky-200/60 text-white'
-                          : 'bg-white/10 border-white/20 text-white hover:bg-white/20'
-                      }`}
-                    >
-                      {isSummaryLoading ? (
-                        <>
-                          <Loader2 className="w-3.5 h-3.5 animate-spin text-sky-200" />
-                          <span>요약 중...</span>
-                        </>
-                      ) : (
-                        <>
-                          <Sparkles className="w-3.5 h-3.5 text-sky-200" />
-                          <span>{isSummaryVisible ? '요약 닫기' : 'AI 핵심요약'}</span>
-                        </>
-                      )}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => toggleCardCollapse(record.id)}
-                      className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium text-white bg-white/10 border border-white/20 rounded-lg hover:bg-white/20 transition-colors whitespace-nowrap shrink-0"
-                    >
-                      {isCollapsed ? (
-                        <>
-                          <ChevronDown className="w-3.5 h-3.5" />
-                          <span>펼치기</span>
-                        </>
-                      ) : (
-                        <>
-                          <ChevronUp className="w-3.5 h-3.5" />
-                          <span>접기</span>
-                        </>
-                      )}
-                    </button>
-                  </div>
-                </div>
-
-                {/* AI Key Summary Strip (1~2 lines) */}
-                {isSummaryVisible && (
-                  <div
-                    className={`px-6 sm:px-7 py-4 bg-blue-50/75 space-y-1.5 ${
-                      !isCollapsed ? 'border-b border-blue-100' : ''
-                    }`}
-                  >
-                    <div className="flex items-center justify-between gap-3">
-                      <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-blue-950">
-                        <Sparkles className="w-3.5 h-3.5 text-blue-800" />
-                        <span>AI 핵심요약</span>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setSummaryVisibleIds((prev) => ({ ...prev, [record.id]: false }))
-                        }
-                        aria-label="요약 닫기"
-                        className="p-1 text-slate-500 hover:text-slate-800 rounded hover:bg-blue-100/70 transition-colors"
-                      >
-                        <X className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
-
-                    {isSummaryLoading ? (
-                      <div className="space-y-1.5 py-0.5 animate-pulse">
-                        <div className="h-3.5 w-11/12 bg-blue-200/70 rounded" />
-                        <div className="h-3.5 w-3/4 bg-blue-200/50 rounded" />
-                      </div>
-                    ) : summaryError ? (
-                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-red-700">
-                        <span>{summaryError}</span>
-                        <button
-                          type="button"
-                          onClick={() => void requestAiSummary(record)}
-                          className="px-2.5 py-1 font-medium text-blue-900 bg-white border border-blue-200 rounded hover:bg-blue-50 transition-colors whitespace-nowrap"
-                        >
-                          다시 시도
-                        </button>
-                      </div>
-                    ) : (
-                      <p className="text-sm text-slate-800 leading-relaxed break-words">
-                        {summaryText}
-                      </p>
-                    )}
-                  </div>
-                )}
-
-                {/* Card Body */}
-                {!isCollapsed && (
-                  <div className="p-6 sm:p-7 space-y-6">
-                    {hasSubItems ? (
-                      <div className="space-y-6">
-                        {record.subItems.map((sub, idx) => {
-                          const num = idx + 1;
-                          return (
-                            <div
-                              key={idx}
-                              className={
-                                idx > 0 ? 'pt-6 border-t border-slate-200 space-y-4' : 'space-y-4'
-                              }
-                            >
-                              <h3 className="text-base font-semibold text-slate-900">
-                                <span className="text-blue-900 tabular-nums mr-1.5">
-                                  소제목 {num}.
-                                </span>
-                                <HighlightedText text={sub.subtitle} terms={searchTerms} />
-                              </h3>
-
-                              <div className="space-y-4 pl-0 sm:pl-3">
-                                <section className="space-y-2">
-                                  <h4 className="text-sm font-semibold text-slate-800">
-                                    가. 관계법령 및 판단기준
-                                  </h4>
-                                  <RichAuditContent
-                                    text={sub.legalBasis}
-                                    terms={searchTerms}
-                                  />
-                                </section>
-
-                                <section className="space-y-2 pt-3 border-t border-slate-100">
-                                  <h4 className="text-sm font-semibold text-slate-800">
-                                    나. 감사결과 확인된 문제점
-                                  </h4>
-                                  <RichAuditContent
-                                    text={sub.findingDetails}
-                                    terms={searchTerms}
-                                  />
-                                </section>
-                              </div>
-                            </div>
-                          );
-                        })}
-                      </div>
-                    ) : (
-                      <div className="space-y-5">
-                        <section className="space-y-2">
-                          <h3 className="text-sm font-semibold text-slate-900">
-                            관계법령 및 판단기준
-                          </h3>
-                          <RichAuditContent
-                            text={record.legalBasis}
-                            terms={searchTerms}
-                          />
-                        </section>
-
-                        <section className="pt-5 border-t border-slate-100 space-y-2">
-                          <h3 className="text-sm font-semibold text-slate-900">
-                            감사결과 확인된 문제점
-                          </h3>
-                          <RichAuditContent
-                            text={record.findingDetails}
-                            terms={searchTerms}
-                          />
-                        </section>
-                      </div>
-                    )}
-
-                    {/* Footnotes (주석) */}
-                    {hasFootnotes && (
-                      <section className="pt-5 border-t border-slate-200 space-y-2 bg-slate-50/70 rounded-lg p-4">
-                        <h3 className="text-xs font-semibold text-slate-600">주석</h3>
-                        <ol className="space-y-2 text-sm text-slate-700 leading-7">
-                          {record.footnotes.map((fn, fIdx) => (
-                            <li key={fIdx} className="flex items-start gap-2">
-                              <span className="font-semibold text-blue-900 tabular-nums shrink-0">
-                                {fn.marker}
-                              </span>
-                              <div className="min-w-0 flex-1">
-                                <RichAuditContent text={fn.text} terms={searchTerms} />
-                              </div>
-                            </li>
-                          ))}
-                        </ol>
-                      </section>
-                    )}
-
-                    {/* Keywords Footer */}
-                    {record.keywords && record.keywords.length > 0 && (
-                      <div className="pt-4 border-t border-slate-100 flex flex-wrap items-center gap-1.5">
-                        <span className="text-xs text-slate-400 mr-1">키워드:</span>
-                        {record.keywords.map((kw) => (
-                          <button
-                            key={kw}
-                            type="button"
-                            onClick={() => {
-                              setInputText(kw);
-                              setQueryText(kw);
-                            }}
-                            className="px-2.5 py-0.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-blue-50 hover:text-blue-900 border border-slate-200 rounded transition-colors"
-                          >
-                            #{kw}
-                          </button>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                )}
-              </article>
+                record={record}
+                searchTerms={searchTerms}
+                isFavorite={favoriteIdSet.has(record.id)}
+                isCollapsed={Boolean(collapsedIds[record.id])}
+                summaryText={summaryText}
+                isSummaryLoading={isSummaryLoading}
+                summaryError={summaryError}
+                isSummaryVisible={isSummaryVisible}
+                onToggleFavorite={onToggleFavorite}
+                onToggleCollapse={toggleCardCollapse}
+                onToggleAiSummary={handleToggleAiSummary}
+                onRetryAiSummary={(r) => void requestAiSummary(r)}
+                onCloseAiSummary={(id) =>
+                  setSummaryVisibleIds((prev) => ({ ...prev, [id]: false }))
+                }
+                onKeywordClick={(kw) => {
+                  setInputText(kw);
+                  setQueryText(kw);
+                }}
+              />
             );
           })}
         </div>
       )}
+
+      <ConfirmModal
+        isOpen={clearConfirmOpen}
+        title="즐겨찾기 전체 해제"
+        description={`현재 저장된 즐겨찾기 감사사례 ${baseCases.length}건을 모두 해제하시겠습니까?`}
+        confirmLabel="전체 해제"
+        onConfirm={() => {
+          onClearFavorites();
+          setClearConfirmOpen(false);
+        }}
+        onCancel={() => setClearConfirmOpen(false)}
+      />
     </div>
   );
 };

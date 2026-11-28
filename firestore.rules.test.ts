@@ -6,7 +6,7 @@
 export interface SecurityTestCase {
   id: number;
   name: string;
-  collection: 'auditFiles' | 'auditCases' | 'admins';
+  collection: 'auditFiles' | 'auditCases' | 'admins' | 'userFavorites';
   operation: 'create' | 'update' | 'delete' | 'get' | 'list';
   actor: 'anonymous' | 'unverified_admin_email' | 'regular_user' | 'admin' | 'bootstrap_admin';
   payload?: Record<string, unknown>;
@@ -118,6 +118,33 @@ export const DIRTY_DOZEN_TESTS: SecurityTestCase[] = [
     collection: 'auditFiles',
     operation: 'get',
     actor: 'regular_user',
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    id: 13,
+    name: 'Cross-User Favorite Creation Spoof',
+    collection: 'userFavorites',
+    operation: 'create',
+    actor: 'regular_user',
+    payload: { userId: 'victim_uid', caseId: 'case_published_1' },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    id: 14,
+    name: 'Draft Case Favorite Probing by Regular User',
+    collection: 'userFavorites',
+    operation: 'create',
+    actor: 'regular_user',
+    payload: { userId: 'regular_uid', caseId: 'case_draft_1' },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    id: 15,
+    name: 'Cross-User Favorite Read / Delete',
+    collection: 'userFavorites',
+    operation: 'delete',
+    actor: 'regular_user',
+    payload: { ownerUid: 'victim_uid' },
     expected: 'PERMISSION_DENIED',
   },
 ];
